@@ -48,9 +48,9 @@ class TranslationService {
   /// API rate limit errors. Each call to translateChapter() enqueues itself here.
   static Future<void> _translationQueue = Future<void>.value();
 
-  /// Cache of chapter/book title translations. Made static because title
-  /// translations (e.g., "朱雀" -> "Vermillion Bird") are deterministic
-  /// and consistent across chapters, novels, and sessions. Avoids redundant
+  /// Cache of chapter/book title translations. Made static because a title's
+  /// English rendering should stay consistent across chapters and sessions.
+  /// This also avoids redundant
   /// API calls for common titles.
   ///
   /// Uses simple LRU eviction when cache size reaches 300 entries:
@@ -87,7 +87,6 @@ class TranslationService {
   Future<String> translateTitle(String title) async {
     final source = title.trim();
     if (source.isEmpty) return '';
-    if (!RegExp(r'[^\x00-\x7F]').hasMatch(source)) return source;
 
     final cached = _titleCache[source];
     if (cached != null) {
@@ -106,14 +105,17 @@ class TranslationService {
             {
               'role': 'system',
               'content':
-                  'You translate Chinese web novel names and chapter headings '
-                  'into English. Personal names of characters stay in Pinyin. '
-                  'Everything else becomes natural English — sects, places, '
-                  'species, realms, techniques, divine abilities, artifacts, '
-                  'titles. A word naming a kind of thing is English even when '
-                  'it looks like a name (朱雀 -> Vermillion Bird). Render '
-                  'chapter markers as "Chapter N". Reply with only the English '
-                  'title on a single line — no quotes, no explanation.',
+                  'You translate web-novel names and chapter headings from any '
+                  'source language into natural English. Detect the language '
+                  'automatically. If the text is already English, return it '
+                  'unchanged except for obvious formatting errors. Preserve '
+                  'personal names using an established English spelling, the '
+                  'original Latin-script spelling, or a standard romanisation '
+                  'for non-Latin scripts. Translate meaningful titles and '
+                  'terms when appropriate, using established conventional '
+                  'English forms when available. Render chapter markers as '
+                  '"Chapter N". Reply with only the English title on a single '
+                  'line — no quotes and no explanation.',
             },
             {'role': 'user', 'content': source},
           ],

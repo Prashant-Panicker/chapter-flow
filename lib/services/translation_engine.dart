@@ -100,7 +100,7 @@ class TranslationEngine {
   String _glossaryBlock(List<GlossaryEntry> terms) {
     if (terms.isEmpty) return '';
     final names =
-        terms.where((e) => e.style == GlossaryStyle.pinyin).toList();
+        terms.where((e) => e.style == GlossaryStyle.transliteration).toList();
     final concepts =
         terms.where((e) => e.style == GlossaryStyle.english).toList();
 
@@ -113,7 +113,7 @@ class TranslationEngine {
       'reuse them exactly, do not invent alternatives.\n',
     );
     if (names.isNotEmpty) {
-      buffer.writeln('\nWrite these as shown (Pinyin names, never translated):');
+      buffer.writeln('\nUse these exact preserved or romanised names:');
       for (final e in names) {
         buffer.writeln('- ${describe(e)}');
       }
@@ -126,9 +126,9 @@ class TranslationEngine {
     }
     if (names.isNotEmpty && concepts.isNotEmpty) {
       buffer.writeln(
-        '\nIf the same term appears in both lists, choose by context: the '
-        'Pinyin form names a specific individual, the English form names a '
-        'kind of thing.',
+        '\nIf the same source term appears in both lists, choose by context: '
+        'one use is a preserved proper name, while the other carries a meaning '
+        'that should be translated into English.',
       );
     }
     return buffer.toString();

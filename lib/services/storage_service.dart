@@ -72,9 +72,9 @@ class StorageService {
   /// binding it is never overwritten, which is what makes the translation
   /// consistent across chunks and chapters.
   ///
-  /// A second binding for the same term is accepted only when its [style]
-  /// differs — that distinguishes a real homonym (a character *named* 朱雀 vs
-  /// the 朱雀 species) from the model simply being inconsistent.
+  /// A second binding for the same source term is accepted only when its
+  /// [style] differs — that distinguishes a proper name from a separate use
+  /// whose meaning should be translated.
   ///
   /// Returns true if all [incoming] terms were added, or false if the glossary
   /// reached its size limit ([_maxGlossaryEntries]) and some terms were rejected.
