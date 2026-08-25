@@ -18,18 +18,18 @@ OpenAI-compatible APIs, called directly from your device with your own API key.
 ## Install
 
 Download the APK from the latest **Build APK** workflow run (artifact
-\`chapterflow-release-apk\`), or build it yourself:
+`chapterflow-release-apk`), or build it yourself:
 
-\`\`\`bash
+```bash
 flutter pub get
 flutter run
-\`\`\`
+```
 
-There is no \`ios/\` folder. To try it on iOS, generate one first:
+There is no `ios/` folder. To try it on iOS, generate one first:
 
-\`\`\`bash
+```bash
 flutter create --org com.example --project-name chapterflow --platforms=ios .
-\`\`\`
+```
 
 ## Getting started
 
