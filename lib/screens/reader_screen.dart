@@ -29,6 +29,7 @@ class ReaderScreen extends StatefulWidget {
     this.prevUrl,
     this.nextUrl,
     this.tocUrl,
+    this.translatorBuilder,
   });
 
   final String url;
@@ -41,6 +42,7 @@ class ReaderScreen extends StatefulWidget {
   final String? nextUrl;
   final String? tocUrl;
   final InAppWebViewController webViewController;
+  final Future<TranslationService?> Function()? translatorBuilder;
 
   @override
   State<ReaderScreen> createState() => _ReaderScreenState();
@@ -67,12 +69,16 @@ class _ReaderScreenState extends State<ReaderScreen>
   bool _continuousEnabled = false;
   bool _busy = false;
   bool _translating = false;
-  bool _translationStarting = false;
+  bool _preferencesLoaded = false;
   int _translationAttemptId = 0; // Per-attempt token to prevent state races
   int _titleResolutionId = 0;
   bool _cancelRequested = false;
   bool _resumeTranslation = false;
   TranslationService? _activeTranslator;
+  TranslationService? _titleTranslator;
+  bool _translationComplete = false;
+  String _translationMode = 'full';
+  String? _translationStatus;
   int _chunkCurrent = 0;
   int _chunkTotal = 0;
   double _fontSize = StorageService.defaultFontSize;
@@ -80,13 +86,13 @@ class _ReaderScreenState extends State<ReaderScreen>
   int _checkpointChunks = 0; // Chunk count backing _completedParts, for resume
   List<GlossaryEntry> _glossary = []; // Extracted glossary for this series
   bool _glossaryReady = false; // True once this chapter's terms were extracted
-  List<GlossaryEntry> _pendingGlossary = []; // Extracted, not yet persisted
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _cancelRequested = true;
     _activeTranslator?.cancel();
+    _titleTranslator?.dispose();
     _persistProgress();
     _scrollController.dispose();
     super.dispose();
@@ -108,7 +114,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     _nextUrl = widget.nextUrl;
     _tocUrl = widget.tocUrl;
     _loadPrefsAndMaybeTranslate();
-    _resolveEnglishTitles();
   }
 
   @override
@@ -132,20 +137,33 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   void _resumeAfterBackground() {
     if (!mounted) return;
-    if (_resumeTranslation && !_translating) {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (_resumeTranslation &&
+        !_translating &&
+        !_busy &&
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed)) {
       _resumeTranslation = false;
-      _startTranslation(force: true, keepCheckpoint: true);
+      _startTranslation(keepCheckpoint: true);
     }
   }
 
   Future<void> _loadPrefsAndMaybeTranslate() async {
     final enabled = await StorageService.instance.getContinuousEnabled();
     final fontSize = await StorageService.instance.getFontSize();
-    final cached = StorageService.instance.getChapter(_url);
+    final gist = await StorageService.instance.getGistMode();
+    final mode = gist ? 'gist' : 'full';
+    final stored = StorageService.instance.getChapter(_url);
+    final cached =
+        stored?.canReuseTranslation(_rawText, mode) == true ? stored : null;
     if (!mounted) return;
     setState(() {
       _continuousEnabled = enabled;
+      _preferencesLoaded = true;
       _fontSize = fontSize;
+      _translationMode = mode;
+      _translationComplete = cached?.isFullyTranslated ?? false;
+      _englishBookTitle = cached?.bookTitleEnglish;
+      _englishChapterTitle = cached?.chapterTitleEnglish;
       if (cached != null && cached.translatedText.isNotEmpty) {
         _translatedText = cached.translatedText;
         // Only resume from an exact per-chunk checkpoint; re-splitting the
@@ -161,15 +179,19 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (cached != null && cached.isFullyTranslated) {
       _restoreProgress(cached.scrollPosition);
     }
-    if (_continuousEnabled &&
-        (cached == null || !cached.isFullyTranslated)) {
+    if (_continuousEnabled && (cached == null || !cached.isFullyTranslated)) {
       await _startTranslation(keepCheckpoint: true);
+    } else {
+      _resolveEnglishTitles();
     }
   }
 
   Future<TranslationService?> _buildTranslator({
     bool showMissingKeyMessage = true,
   }) async {
+    if (widget.translatorBuilder != null) {
+      return widget.translatorBuilder!();
+    }
     final provider = await StorageService.instance.getAiProvider();
     String? key;
     try {
@@ -194,67 +216,79 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
-  Future<void> _startTranslation({
-    bool force = false,
-    bool keepCheckpoint = false,
-  }) async {
-    if (_translationStarting || _translating) return;
-    _translationStarting = true;
-    TranslationService? translator;
-    try {
-      translator = await _buildTranslator();
-    } finally {
-      _translationStarting = false;
-    }
-    if (translator == null || !mounted || _translating) return;
-
-    // Increment attempt ID to prevent state races from stale attempts
-    _translationAttemptId++;
-    final attemptId = _translationAttemptId;
-
-    _activeTranslator = translator;
+  Future<void> _startTranslation({bool keepCheckpoint = false}) async {
+    if (_translating || _busy || !_preferencesLoaded) return;
+    final attemptId = ++_translationAttemptId;
+    _titleResolutionId++;
+    _titleTranslator?.cancel();
     setState(() {
       _translating = true;
       _cancelRequested = false;
+      _translationStatus = 'Preparing translation…';
+      _chunkCurrent = 0;
+      _chunkTotal = 0;
     });
-
-    final resumeChunks = keepCheckpoint ? _checkpointChunks : 0;
-    final resumeParts = keepCheckpoint ? _completedParts : const <String>[];
-    DateTime? lastCheckpointWrite;
-
+    TranslationService? translator;
     try {
+      translator = await _buildTranslator();
+      if (translator == null || !mounted) return;
+      _activeTranslator = translator;
+      if (_cancelRequested) throw TranslationCancelledException();
+      if (_translationMode != translator.mode.name || !keepCheckpoint) {
+        _checkpointChunks = 0;
+        _completedParts = [];
+        _glossaryReady = false;
+        _translatedText = '';
+      }
+      _translationMode = translator.mode.name;
+      _translationComplete = false;
+      final resumeChunks = _checkpointChunks;
+      final resumeParts = List<String>.from(_completedParts);
       final seriesKey = Chapter.seriesKeyFor(
         Uri.tryParse(_url)?.host ?? '',
         _sourceBookTitle,
+        fallbackUrl: _tocUrl ?? _url,
       );
 
       // Resuming mid-chapter reuses the terms the first attempt extracted;
       // re-running extraction would pay for the same request twice.
-      if (!_glossaryReady || resumeChunks == 0) {
+      if (!_glossaryReady) {
         _glossary = StorageService.instance.glossaryFor(seriesKey).toList();
-        _pendingGlossary = [];
+        setState(
+          () => _translationStatus = 'Preparing glossary (up to 20 seconds)…',
+        );
         if (!_cancelRequested) {
-          final extracted = await translator.extractGlossary(
-            rawText: _rawText,
-            known: _glossary,
-            shouldCancel: () =>
-                _cancelRequested || _translationAttemptId != attemptId,
-          );
-          if (extracted.isNotEmpty &&
-              !_cancelRequested &&
-              _translationAttemptId == attemptId) {
-            _glossary.addAll(extracted);
-            _pendingGlossary = extracted;
+          try {
+            final extracted = await translator.extractGlossary(
+              rawText: _rawText,
+              known: _glossary,
+              shouldCancel: () => _cancelRequested,
+            );
+            final accepted = await StorageService.instance.mergeGlossary(
+              seriesKey,
+              extracted,
+            );
+            if (!accepted && StorageService.instance.isInitialized) {
+              _showSnack('Glossary is full. Existing terms will be used.');
+            }
+            _glossary = StorageService.instance.glossaryFor(seriesKey).toList();
+            _glossaryReady = true;
+          } on TranslationCancelledException {
+            rethrow;
+          } catch (e) {
+            _showSnack(
+              'Glossary unavailable: ${_sanitizeError(e)}. Using saved terms.',
+            );
           }
         }
-        _glossaryReady = true;
       }
 
       // Translate the chapter with glossary context, resuming from any checkpoint
       final result = await translator.translateChapter(
         rawText: _rawText,
         glossary: () => _glossary,
-        shouldCancel: () => _cancelRequested || _translationAttemptId != attemptId,
+        shouldCancel: () =>
+            _cancelRequested || _translationAttemptId != attemptId,
         startFromChunk: resumeChunks,
         priorParts: resumeParts,
         onProgress: (current, total, partial) {
@@ -263,64 +297,58 @@ class _ReaderScreenState extends State<ReaderScreen>
             _chunkCurrent = current;
             _chunkTotal = total;
             _translatedText = partial;
+            _translationStatus = null;
           });
         },
-        onChunkComplete: (completed, total, parts) {
+        onRetry: (delay) {
+          if (!mounted || _translationAttemptId != attemptId) return;
+          setState(
+            () => _translationStatus =
+                'Provider busy. Retrying in ${delay.inSeconds} seconds…',
+          );
+        },
+        onChunkComplete: (completed, total, parts) async {
           if (_translationAttemptId != attemptId) return;
           _checkpointChunks = completed;
           _completedParts = List<String>.from(parts);
-          // The imminent final save below covers the last chunk; avoid a
-          // redundant double write to Hive.
-          if (completed == total) return;
-          // Throttle checkpoint writes so long chapters don't hit Hive every chunk.
-          final now = DateTime.now();
-          if (lastCheckpointWrite != null &&
-              now.difference(lastCheckpointWrite!) < const Duration(seconds: 5)) {
-            return;
-          }
-          lastCheckpointWrite = now;
-          unawaited(
-            _saveChapter(
-              checkpointChunks: completed,
-              checkpointParts: _completedParts,
-            ),
+          await _saveChapter(
+            checkpointChunks: completed,
+            checkpointParts: _completedParts,
           );
         },
       );
 
       // Verify this attempt is still current before updating state
-      if (_translationAttemptId != attemptId || !mounted) return;
+      if (_translationAttemptId != attemptId) return;
+      _translatedText = result;
 
-      setState(() {
-        _translatedText = result;
-        _translating = false;
-      });
-
-      // Translation finished: clear the checkpoint and save the final text
+      await _saveChapter(checkpointChunks: 0);
       _checkpointChunks = 0;
       _completedParts = [];
-      await _saveChapter(checkpointChunks: 0);
-      if (_pendingGlossary.isNotEmpty) {
-        // Note: returns false if glossary hit capacity; for now we ignore this
-        // signal and rely on first-write-wins to preserve consistency.
-        // TODO: Consider showing a warning if glossary becomes full.
-        await StorageService.instance.mergeGlossary(
-          seriesKey,
-          _pendingGlossary,
-        );
-        _pendingGlossary = [];
-      }
+      _translationComplete = true;
+      _resumeTranslation = false;
     } on TranslationCancelledException {
       if (_translationAttemptId != attemptId) return;
-      if (mounted) setState(() => _translating = false);
-      await _flushCheckpoint();
+      await _tryFlushCheckpoint();
     } catch (e) {
+      await _tryFlushCheckpoint();
       if (mounted && _translationAttemptId == attemptId) {
-        setState(() => _translating = false);
         _showSnack('Translation error: ${_sanitizeError(e)}');
       }
     } finally {
+      translator?.dispose();
       if (identical(_activeTranslator, translator)) _activeTranslator = null;
+      if (mounted && _translationAttemptId == attemptId) {
+        setState(() {
+          _translating = false;
+          _translationStatus = null;
+        });
+        if (_resumeTranslation) {
+          _resumeAfterBackground();
+        } else {
+          _resolveEnglishTitles();
+        }
+      }
     }
   }
 
@@ -334,7 +362,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// Persists the chunks that finished before a cancellation, so a process
   /// kill while backgrounded doesn't make the user pay for them again.
   Future<void> _flushCheckpoint() async {
-    if (_checkpointChunks <= 0 || _completedParts.isEmpty) return;
+    if (_checkpointChunks <= 0 || _completedParts.isEmpty) {
+      _translatedText = '';
+      return;
+    }
     _translatedText = _completedParts.join('\n\n');
     await _saveChapter(
       checkpointChunks: _checkpointChunks,
@@ -342,7 +373,18 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
+  Future<void> _tryFlushCheckpoint() async {
+    try {
+      await _flushCheckpoint();
+    } catch (error) {
+      _showSnack(
+        'Could not save translation progress: ${_sanitizeError(error)}',
+      );
+    }
+  }
+
   void _cancelTranslation() {
+    _resumeTranslation = false;
     setState(() => _cancelRequested = true);
     _activeTranslator?.cancel();
   }
@@ -350,15 +392,15 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _setContinuousEnabled(bool enabled) async {
     setState(() => _continuousEnabled = enabled);
     await StorageService.instance.setContinuousEnabled(enabled);
-    if (enabled && _translatedText.isEmpty && !_translating) {
-      _startTranslation();
+    if (enabled && !_translationComplete && !_translating) {
+      _startTranslation(keepCheckpoint: true);
     }
   }
 
-  String _normalizeBookTitle(String? extracted) {
+  String _normalizeBookTitle(String? extracted, {String? sourceUrl}) {
     final value = extracted?.trim() ?? '';
     if (value.isNotEmpty) return value;
-    return Uri.tryParse(_url)?.host ?? 'Unknown book';
+    return Uri.tryParse(sourceUrl ?? _url)?.host ?? 'Unknown book';
   }
 
   String get _displayBookTitle =>
@@ -385,25 +427,38 @@ class _ReaderScreenState extends State<ReaderScreen>
     final resolutionId = ++_titleResolutionId;
     final bookTitle = _sourceBookTitle;
     final chapterTitle = _sourceChapterTitle;
+    _titleTranslator?.cancel();
     final translator = await _buildTranslator(showMissingKeyMessage: false);
     if (translator == null || !mounted || resolutionId != _titleResolutionId) {
+      translator?.dispose();
       return;
     }
-    if (bookTitle.isNotEmpty && _englishBookTitle == null) {
-      final english = await translator.translateTitle(bookTitle);
-      if (mounted &&
-          resolutionId == _titleResolutionId &&
-          english.isNotEmpty) {
-        setState(() => _englishBookTitle = english);
+    _titleTranslator = translator;
+    try {
+      if (bookTitle.isNotEmpty && _englishBookTitle == null) {
+        final english = await translator.translateTitle(bookTitle);
+        if (mounted &&
+            resolutionId == _titleResolutionId &&
+            english.isNotEmpty) {
+          setState(() => _englishBookTitle = english);
+        }
       }
-    }
-    if (chapterTitle.isNotEmpty && _englishChapterTitle == null) {
-      final english = await translator.translateTitle(chapterTitle);
-      if (mounted &&
-          resolutionId == _titleResolutionId &&
-          english.isNotEmpty) {
-        setState(() => _englishChapterTitle = english);
+      if (!mounted || resolutionId != _titleResolutionId) return;
+      if (chapterTitle.isNotEmpty && _englishChapterTitle == null) {
+        final english = await translator.translateTitle(chapterTitle);
+        if (mounted &&
+            resolutionId == _titleResolutionId &&
+            english.isNotEmpty) {
+          setState(() => _englishChapterTitle = english);
+        }
       }
+    } on TranslationCancelledException {
+      // Navigation or a foreground translation superseded these title requests.
+    } catch (error) {
+      _showSnack('Title translation unavailable: ${_sanitizeError(error)}');
+    } finally {
+      translator.dispose();
+      if (identical(_titleTranslator, translator)) _titleTranslator = null;
     }
   }
 
@@ -432,7 +487,9 @@ class _ReaderScreenState extends State<ReaderScreen>
         chapterTitleEnglish: _englishChapterTitle,
         chapterNumber: _chapterNumber,
         rawText: _rawText,
-        translatedText: _translatedText,
+        translatedText: checkpointChunks > 0
+            ? checkpointParts!.join('\n\n')
+            : _translatedText,
         scrollPosition: scrollPosition,
         savedAt: DateTime.now(),
         lastReadAt: DateTime.now(),
@@ -442,6 +499,8 @@ class _ReaderScreenState extends State<ReaderScreen>
         tocUrl: _tocUrl,
         completedSourceChunks: checkpointChunks,
         checkpointParts: checkpointChunks > 0 ? checkpointParts : null,
+        translationMode: _translationMode,
+        checkpointVersion: Chapter.currentCheckpointVersion,
       ),
     );
   }
@@ -467,26 +526,54 @@ class _ReaderScreenState extends State<ReaderScreen>
     String targetUrl, {
     required String previousUrl,
   }) async {
-    for (var attempt = 0; attempt < 25; attempt++) {
+    String? lastBody;
+    String? lastUrl;
+    for (var attempt = 0; attempt < 75; attempt++) {
       await Future.delayed(const Duration(milliseconds: 400));
       if (!mounted) return;
       try {
         final currentUrl =
             (await widget.webViewController.getUrl())?.toString();
         final progress = await widget.webViewController.getProgress() ?? 0;
-        if (currentUrl == null || currentUrl == previousUrl || progress < 80) {
+        if (currentUrl == null || currentUrl == previousUrl || progress < 100) {
           continue;
         }
-        final raw = await widget.webViewController
-            .evaluateJavascript(source: kExtractChapterJs);
+        final pageState = parseExtractResult(
+          await widget.webViewController.evaluateJavascript(
+            source: kPageStateJs,
+          ),
+        );
+        if (pageState['challenge'] == true) {
+          _showSnack(
+            'Complete the site verification in Browser, then open Reader.',
+          );
+          if (mounted) Navigator.of(context).pop();
+          return;
+        }
+        final raw = await widget.webViewController.evaluateJavascript(
+          source: kExtractChapterJs,
+        );
         final data = parseExtractResult(raw);
         final bodyText = (data['bodyText'] as String? ?? '').trim();
+        if (bodyText != lastBody || currentUrl != lastUrl) {
+          lastBody = bodyText;
+          lastUrl = currentUrl;
+          continue;
+        }
         if (bodyText.length >= 40) {
-          final bookTitle = _normalizeBookTitle(data['bookTitle'] as String?);
+          final bookTitle = _normalizeBookTitle(
+            data['bookTitle'] as String?,
+            sourceUrl: currentUrl,
+          );
           final bookChanged = bookTitle != _sourceBookTitle;
           final savedChapter = StorageService.instance.getChapter(currentUrl);
+          final gist = await StorageService.instance.getGistMode();
+          if (!mounted) return;
+          final mode = gist ? 'gist' : 'full';
           final reusableChapter =
-              savedChapter?.rawText == bodyText ? savedChapter : null;
+              savedChapter?.canReuseTranslation(bodyText, mode) == true
+                  ? savedChapter
+                  : null;
           final savedParts = reusableChapter?.checkpointParts;
           final hasCheckpoint =
               (reusableChapter?.completedSourceChunks ?? 0) > 0 &&
@@ -501,30 +588,33 @@ class _ReaderScreenState extends State<ReaderScreen>
             _prevUrl = data['prevUrl'] as String?;
             _nextUrl = data['nextUrl'] as String?;
             _tocUrl = data['tocUrl'] as String?;
-            _sourceChapterTitle =
-                _normalizeChapterTitle(data['chapterTitle'] as String?);
+            _sourceChapterTitle = _normalizeChapterTitle(
+              data['chapterTitle'] as String?,
+            );
             _sourceBookTitle = bookTitle;
             if (bookChanged) {
               _englishBookTitle = reusableChapter?.bookTitleEnglish;
             }
             _englishChapterTitle = reusableChapter?.chapterTitleEnglish;
             _translatedText = reusableChapter?.translatedText ?? '';
+            _translationMode = mode;
+            _translationComplete = reusableChapter?.isFullyTranslated ?? false;
             _busy = false;
             // A new chapter has nothing in common with the last one's
             // checkpoint or glossary — discard both.
             _checkpointChunks =
                 hasCheckpoint ? reusableChapter!.completedSourceChunks : 0;
             _completedParts =
-                hasCheckpoint ? List<String>.from(savedParts!) : [];
+                hasCheckpoint ? List<String>.from(savedParts) : [];
             _glossary = [];
             _glossaryReady = false;
-            _pendingGlossary = [];
           });
           _restoreProgress(reusableChapter?.scrollPosition ?? 0);
-          _resolveEnglishTitles();
           if (_continuousEnabled &&
               (reusableChapter == null || !reusableChapter.isFullyTranslated)) {
             await _startTranslation(keepCheckpoint: true);
+          } else {
+            _resolveEnglishTitles();
           }
           return;
         }
@@ -553,9 +643,8 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   void _showSnack(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   void _restoreProgress(double fraction) {
@@ -597,15 +686,15 @@ class _ReaderScreenState extends State<ReaderScreen>
       case ReaderViewMode.source:
         return _rawText;
       case ReaderViewMode.bilingual:
-        final eng = _translatedText.isEmpty
-            ? '(Not translated yet)'
-            : _translatedText;
+        final eng =
+            _translatedText.isEmpty ? '(Not translated yet)' : _translatedText;
         return '$_rawText\n\n──── English ────\n\n$eng';
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final showTranslateButton = !_translationComplete && !_translating;
     final showPlaceholder = _viewMode != ReaderViewMode.source &&
         _translatedText.isEmpty &&
         !_translating;
@@ -679,9 +768,10 @@ class _ReaderScreenState extends State<ReaderScreen>
                 children: [
                   Expanded(
                     child: Text(
-                      _chunkTotal == 0
-                          ? 'Translating…'
-                          : 'Chunk $_chunkCurrent/$_chunkTotal',
+                      _translationStatus ??
+                          (_chunkTotal == 0
+                              ? 'Translating…'
+                              : 'Chunk $_chunkCurrent/$_chunkTotal'),
                       style: const TextStyle(
                         fontWeight: FontWeight.w600,
                         fontSize: 13,
@@ -695,15 +785,21 @@ class _ReaderScreenState extends State<ReaderScreen>
                 ],
               ),
             ),
-          if (showPlaceholder)
+          if (showTranslateButton)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
               child: SizedBox(
                 width: double.infinity,
                 child: OutlinedButton.icon(
-                  onPressed: _busy ? null : () => _startTranslation(force: true),
+                  onPressed: _busy || !_preferencesLoaded
+                      ? null
+                      : () => _startTranslation(keepCheckpoint: true),
                   icon: const Icon(Icons.translate, size: 18),
-                  label: const Text('Translate this chapter'),
+                  label: Text(
+                    _checkpointChunks > 0
+                        ? 'Resume translation'
+                        : 'Translate this chapter',
+                  ),
                 ),
               ),
             ),
@@ -744,9 +840,9 @@ class _ReaderScreenState extends State<ReaderScreen>
         hasNext: _nextUrl != null,
         hasToc: _tocUrl != null,
         autoTranslateEnabled: _continuousEnabled,
-        autoTranslateBusy: false,
+        autoTranslateBusy: !_preferencesLoaded,
         onAutoTranslateChanged: _setContinuousEnabled,
-        busy: _busy || _translating,
+        busy: _busy || _translating || !_preferencesLoaded,
         onPrev: () {
           if (_prevUrl != null) _navigate(_prevUrl!);
         },

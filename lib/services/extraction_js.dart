@@ -25,17 +25,28 @@ const String kExtractChapterJs = r"""
     for (var i = 0; i < junk.length; i++) {
       try { junk[i].remove(); } catch (e) {}
     }
-    var t = (clone.innerText || clone.textContent || '').replace(/\r/g, '');
+    // Detached nodes have no layout-backed innerText. Preserve HTML breaks
+    // explicitly before reading textContent.
+    var breaks = clone.querySelectorAll('br');
+    for (var j = 0; j < breaks.length; j++) {
+      breaks[j].replaceWith(document.createTextNode('\n'));
+    }
+    var blocks = clone.querySelectorAll('p,div,section,blockquote,li,h1,h2,h3');
+    for (var k = 0; k < blocks.length; k++) {
+      blocks[k].insertBefore(document.createTextNode('\n\n'), blocks[k].firstChild);
+      blocks[k].appendChild(document.createTextNode('\n\n'));
+    }
+    var t = (clone.textContent || '').replace(/\r/g, '');
     return t.replace(/\n{3,}/g, '\n\n').trim();
   }
 
   // --- Body text ---
   var bodySelectors = [
-    '#content', '#chaptercontent', '#chapter-content', '#chapter_content',
+    '#chaptercontent', '#chapter-content', '#chapter_content',
     '.chapter-content', '.chapter_content', '.chaptercontent',
     '#booktext', '#BookText', '.readcontent', '.read-content',
     '.novel-content', '.book-content', '#htmlContent', '#TextContent',
-    'article', '.content', '.txt', '.text', '.chapter', '#chapters'
+    '#content', 'article', '.content', '.txt', '.text', '.chapter', '#chapters'
   ];
   var bodyEl = null;
   for (var i = 0; i < bodySelectors.length; i++) {
@@ -114,12 +125,12 @@ const String kExtractChapterJs = r"""
     var parts = raw.split(/\s*[|\-–—_»>·・~]\s*/)
       .map(function (s) { return s.trim(); })
       .filter(function (s) { return s.length > 0; });
-    if (parts.length <= 1) return raw;
+    if (parts.length <= 1) return chapterLike.test(raw) ? '' : raw;
     var candidates = parts.slice(0, parts.length - 1);
     for (var k = candidates.length - 1; k >= 0; k--) {
       if (!chapterLike.test(candidates[k])) return candidates[k];
     }
-    return candidates[candidates.length - 1] || parts[0];
+    return '';
   }
 
   function findChapterTitle() {

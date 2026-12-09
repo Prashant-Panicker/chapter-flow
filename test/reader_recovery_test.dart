@@ -1,0 +1,152 @@
+import 'dart:async';
+
+import 'package:chapterflow/main.dart' show browserNavigationUrl, rootTabIndex;
+import 'package:chapterflow/models/chapter.dart';
+import 'package:chapterflow/models/glossary_entry.dart';
+import 'package:chapterflow/screens/offline_reader_screen.dart';
+import 'package:chapterflow/screens/reader_screen.dart';
+import 'package:chapterflow/services/translation_service.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues({
+      'continuous_translate_enabled': true,
+    });
+    browserNavigationUrl.value = null;
+    rootTabIndex.value = 1;
+  });
+
+  testWidgets(
+      'resumes when background cancellation finishes after foregrounding',
+      (tester) async {
+    final cancellation = Completer<String>();
+    var translations = 0;
+    Future<TranslationService?> build() async => _Translator(
+          translate: (_, __, ___) {
+            translations++;
+            return translations == 1
+                ? cancellation.future
+                : Future.value('Finished translation');
+          },
+        );
+    await tester.pumpWidget(_reader(build));
+    await tester.pumpAndSettle();
+    expect(translations, 1);
+    tester.binding
+        .handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding
+        .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(translations, 1);
+    cancellation.completeError(TranslationCancelledException());
+    await tester.pumpAndSettle();
+    expect(translations, 2);
+    expect(find.text('Finished translation'), findsOneWidget);
+  });
+
+  testWidgets('failed partial translation exposes retry with exact chunk parts',
+      (tester) async {
+    var translations = 0;
+    Future<TranslationService?> build() async => _Translator(
+          translate: (start, prior, onChunkComplete) async {
+            if (++translations == 1) {
+              await onChunkComplete?.call(1, 2, ['completed first chunk']);
+              throw TranslationChunkFailure(1, 2, 'connection lost');
+            }
+            expect(start, 1);
+            expect(prior, ['completed first chunk']);
+            return 'Finished translation';
+          },
+        );
+    await tester.pumpWidget(_reader(build));
+    await tester.pumpAndSettle();
+    expect(find.text('Resume translation'), findsOneWidget);
+    expect(find.text('completed first chunk'), findsOneWidget);
+    await tester.tap(find.text('Resume translation'));
+    await tester.pumpAndSettle();
+    expect(translations, 2);
+    expect(find.text('Finished translation'), findsOneWidget);
+    expect(find.text('Resume translation'), findsNothing);
+  });
+
+  testWidgets(
+      'partial offline chapters identify incompleteness and offer resume',
+      (tester) async {
+    final chapter = Chapter(
+      id: 'https://test.invalid/chapter',
+      url: 'https://test.invalid/chapter',
+      bookTitle: 'Book',
+      chapterTitle: 'Chapter',
+      rawText: 'source',
+      translatedText: 'first part',
+      completedSourceChunks: 1,
+      checkpointParts: ['first part'],
+      savedAt: DateTime(2026),
+      lastReadAt: DateTime(2026),
+      sourceDomain: 'test.invalid',
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: OfflineReaderScreen(chapter: chapter),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('not complete'), findsOneWidget);
+    await tester.tap(find.text('Resume in Browser'));
+    await tester.pumpAndSettle();
+    expect(browserNavigationUrl.value, chapter.url);
+    expect(rootTabIndex.value, 0);
+  });
+}
+
+Widget _reader(Future<TranslationService?> Function() build) => MaterialApp(
+      home: ReaderScreen(
+        url: 'https://test.invalid/chapter',
+        pageTitle: 'Chapter',
+        bodyText: 'source',
+        bookTitle: 'Book',
+        webViewController: _Controller(),
+        translatorBuilder: build,
+      ),
+    );
+
+class _Controller implements InAppWebViewController {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Translator extends TranslationService {
+  _Translator({required this.translate}) : super(apiKey: 'test-key');
+
+  final Future<String> Function(
+    int start,
+    List<String> prior,
+    FutureOr<void> Function(int, int, List<String>)? onChunkComplete,
+  ) translate;
+
+  @override
+  Future<String> translateTitle(String title) async => title;
+
+  @override
+  Future<List<GlossaryEntry>> extractGlossary({
+    required String rawText,
+    required List<GlossaryEntry> known,
+    required bool Function() shouldCancel,
+  }) async =>
+      [];
+
+  @override
+  Future<String> translateChapter({
+    required String rawText,
+    required void Function(int, int, String) onProgress,
+    required bool Function() shouldCancel,
+    List<GlossaryEntry> Function()? glossary,
+    int startFromChunk = 0,
+    List<String> priorParts = const [],
+    FutureOr<void> Function(int, int, List<String>)? onChunkComplete,
+    void Function(Duration)? onRetry,
+  }) =>
+      translate(startFromChunk, priorParts, onChunkComplete);
+}

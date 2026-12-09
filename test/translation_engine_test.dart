@@ -59,6 +59,51 @@ void main() {
       throwsA(isA<StateError>()),
     );
   });
+
+  test('accepts SSE without a space and ignores usage-only events', () async {
+    final engine = _engine(
+      'data:{"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]}\n'
+      'data:{"choices":[],"usage":{"completion_tokens":1}}\n'
+      'data:[DONE]\n',
+    );
+    expect(
+        await engine.translateChunk(
+          'source',
+          terms: const [],
+          continuity: '',
+          shouldCancel: () => false,
+          onStreamProgress: (_) {},
+        ),
+        'Hello');
+  });
+
+  test('batches rapid deltas without losing the final output', () async {
+    final engine = _engine(
+      '${'data:{"choices":[{"delta":{"content":"x"}}]}\n' * 1000}'
+      'data:[DONE]\n',
+    );
+    final updates = <String>[];
+    final result = await engine.translateChunk(
+      'source',
+      terms: const [],
+      continuity: '',
+      shouldCancel: () => false,
+      onStreamProgress: updates.add,
+    );
+    expect(result, 'x' * 1000);
+    expect(updates.last, result);
+    expect(updates.length, lessThan(100));
+  });
+
+  test('oversized paragraphs prefer sentence boundaries', () {
+    final engine = _engine('');
+    final source = '${'a' * 2000}. ${'b' * 1800}';
+    final chunks = engine.chunkText(source);
+    expect(chunks, ['${'a' * 2000}.', 'b' * 1800]);
+    expect(
+        chunks.every((chunk) => chunk.length <= TranslationEngine.chunkChars),
+        isTrue);
+  });
 }
 
 TranslationEngine _engine(String body) {

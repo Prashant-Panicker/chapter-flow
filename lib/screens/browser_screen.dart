@@ -121,6 +121,13 @@ class _BrowserScreenState extends State<BrowserScreen> {
     try {
       final extractionUrl = (await controller.getUrl())?.toString();
       if (extractionUrl == null) return;
+      final pageState = parseExtractResult(
+        await controller.evaluateJavascript(source: kPageStateJs),
+      );
+      if (pageState['challenge'] == true) {
+        _showSnack('Complete the site verification before opening Reader.');
+        return;
+      }
       final raw = await controller.evaluateJavascript(source: kExtractChapterJs);
       final currentUrl = (await controller.getUrl())?.toString();
       if (currentUrl != extractionUrl) {

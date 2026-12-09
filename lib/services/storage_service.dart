@@ -265,7 +265,7 @@ class StorageService {
   }
 
   /// When true, chapters are translated in condensed (gist) style instead of
-  /// full literary output. Affects new translations only.
+  /// full literary output. Live Reader only reuses matching cached output.
   Future<void> setGistMode(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_keyGistMode, enabled);

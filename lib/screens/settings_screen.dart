@@ -75,11 +75,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
     setState(() => _saving = true);
+    final translator = TranslationService(apiKey: value, provider: _provider);
     try {
-      await TranslationService(
-        apiKey: value,
-        provider: _provider,
-      ).validateApiKey();
+      await translator.validateApiKey();
       await StorageService.instance.setApiKeyFor(_provider, value);
       if (!mounted) return;
       setState(() {
@@ -92,6 +90,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } catch (_) {
       _showSnack('Could not save key.');
     } finally {
+      translator.dispose();
       if (mounted) setState(() => _saving = false);
     }
   }
@@ -326,8 +325,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           children: [
             const Text(
               'Condensed (gist) keeps events, dialogue, and context while '
-              'cutting filler. New translations only — already-saved chapters '
-              'are unchanged.',
+              'cutting filler. Live Reader reuses only translations in the '
+              'selected style. Existing offline copies remain readable until '
+              'replaced by a new translation.',
               style: TextStyle(color: AppTheme.textSecondary, height: 1.4),
             ),
             const SizedBox(height: 8),
