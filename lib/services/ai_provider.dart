@@ -3,7 +3,7 @@ enum AiProvider {
   /// Moonshot Kimi (api.moonshot.ai)
   kimi,
 
-  /// DeepSeek V4 Flash (api.deepseek.com)
+  /// DeepSeek V4.1 Flash (api.deepseek.com)
   deepseekV4Flash,
 }
 
@@ -13,7 +13,7 @@ extension AiProviderX on AiProvider {
       case AiProvider.kimi:
         return 'Kimi (Moonshot)';
       case AiProvider.deepseekV4Flash:
-        return 'DeepSeek V4 Flash';
+        return 'DeepSeek V4.1 Flash';
     }
   }
 
@@ -22,7 +22,7 @@ extension AiProviderX on AiProvider {
       case AiProvider.kimi:
         return 'kimi-k2.6';
       case AiProvider.deepseekV4Flash:
-        return 'deepseek-v4-flash';
+        return 'deepseek-flash';
     }
   }
 
@@ -55,6 +55,7 @@ extension AiProviderX on AiProvider {
     switch (id) {
       case 'deepseekV4Flash':
       case 'deepseek_v4_flash':
+      case 'deepseek-flash':
       case 'deepseek-v4-flash':
         return AiProvider.deepseekV4Flash;
       case 'kimi':
