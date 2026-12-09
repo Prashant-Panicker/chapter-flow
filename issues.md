@@ -1,0 +1,92 @@
+# ChapterFlow — Code Review Findings
+
+**Scope:** Static review of the main branch, covering translation startup, streaming, lifecycle, caching, navigation, extraction, glossary, library, and architecture. API-key validation and automated tests are intentionally excluded. No runtime reproduction or provider compatibility testing was performed. Findings describe defects or risks; some are conditional or design limitations rather than confirmed runtime failures.
+
+## P0 — Translation startup and reliability
+
+- [ ] TR-01 — Blocking glossary extraction: `ReaderScreen._startTranslation` waits for a non-streaming thinking-mode glossary request (up to 16,000 output tokens; 10-minute receive timeout) before starting chapter translation. Most likely cause of apparent startup hangs. (`reader_screen.dart:224–245`, `translation_service.dart:166–205`)
+- [ ] TR-02 — Silent API failures: title and glossary extraction swallow exceptions, concealing the reason for failure. (`translation_service.dart:141–143,203–205`)
+- [ ] TR-03 — Global static translation queue: stalled chapter operations block subsequent translation requests across service instances; cancellation of a queued job does not immediately remove it. (`translation_service.dart:46–49,229–266`)
+- [ ] TR-04 — No resume/retry button when partial translated text exists; manual retry is available only when translated text is empty. (`reader_screen.dart:559–563,650–659`)
+- [ ] TR-05 — Concurrent title and glossary requests can contend for provider rate limits; neither goes through the chapter queue. (`reader_screen.dart:108–109,375–390`)
+- [ ] TR-06 — Duplicate-start race: no in-flight guard before awaiting translator construction; rapid actions or preference initialization may launch overlapping attempts. (`reader_screen.dart:139–166,195–210`)
+- [ ] TR-07 — Background resume race: if cancellation is still finishing when the app resumes, the resume condition is false and there is no subsequent automatic restart. (`reader_screen.dart:112–137,304–315`)
+- [ ] TR-08 — Fragile SSE parsing: accepts only lines beginning with `data: `; malformed events and error payloads are silently ignored. (`translation_engine.dart:373–392`)
+- [ ] TR-09 — Incomplete streams accepted as successful: non-empty output is returned even if the stream ends without a normal completion signal. (`translation_engine.dart:373–398`)
+- [ ] TR-10 — No finish_reason validation: token-limit truncation or abnormal termination can be saved as completed translation. (`translation_engine.dart:383–398`)
+- [ ] TR-11 — No explicit output token budget for chapter translation; output depends on provider defaults. (`translation_engine.dart:346–358`)
+- [ ] TR-12 — Long retry waits: retry headers permit waits of up to 300 seconds per retry; no visible retry countdown/status. (`translation_engine.dart:158–187,261–306`)
+- [ ] TR-13 — No overall translation deadline; per-request timeouts do not bound the entire chapter operation. (`translation_service.dart:20–28,268–324`)
+- [ ] TR-14 — Unused `force` argument: forced translation has no distinct behavior. (`reader_screen.dart:195–215`)
+- [ ] TR-15 — Chunk progress is not initialized before first streamed output; reader displays a generic translating label while waiting. (`translation_service.dart:279–317`, `reader_screen.dart:625–640`)
+- [ ] TR-16 — Disabling auto-translate does not cancel an active translation; clarify intended toggle semantics. (`reader_screen.dart:341–347`)
+- [ ] TR-17 — Title requests lack cancellation and can outlive the reader. (`translation_service.dart:87–144`, `reader_screen.dart:375–390`)
+- [ ] TR-18 — Every content delta builds the cumulative translation string and triggers setState; no throttling or batching. Potential UI lag. (`translation_engine.dart:387–389`, `translation_service.dart:308–314`, `reader_screen.dart:251–258`)
+
+## P1 — Cache and persistence
+
+- [ ] CP-01 — Cache identity is URL-only; source revisions and settings are not represented. (`chapter.dart:6–7`, `storage_service.dart:120–125`)
+- [ ] CP-02 — Full and gist mode share cached translations, so switching modes can show incompatible cached content. (`reader_screen.dart:139–166,187–192`)
+- [ ] CP-03 — Checkpoints have no source-text or chunking version/hash; resuming changed source text may skip or duplicate content. (`chapter.dart:31–45`, `translation_service.dart:279–286`)
+- [ ] CP-04 — Library and offline navigation open partial checkpoints as ordinary offline chapters, without a way to resume translation. (`library_screen.dart:235–245`, `offline_reader_screen.dart:106–118,134–148`)
+- [ ] CP-05 — Throttled checkpoint writes can lose recent completed chunks on abrupt termination. (`reader_screen.dart:259–279`)
+- [ ] CP-06 — Generic translation errors do not flush the latest checkpoint. (`reader_screen.dart:304–315`)
+- [ ] CP-07 — In-memory checkpoints are cleared before final save succeeds, reducing recovery options if persistence fails. (`reader_screen.dart:290–293`)
+- [ ] CP-08 — Saving a new Chapter object without preserving existing scrollPosition resets reading progress. (`reader_screen.dart:392–419`, `chapter.dart:57`)
+
+## P1 — Navigation and chapter loading
+
+- [ ] NV-01 — Live Prev/Next navigation does not check cached chapters before retranslation. (`reader_screen.dart:439–481`)
+- [ ] NV-02 — Offline-to-browser handoff only persists a URL and switches tabs; the already-mounted Browser WebView is not instructed to load that URL. (`offline_reader_screen.dart:120–132`, `browser_screen.dart:40–64`, `main.dart:156–169`)
+- [ ] NV-03 — Chapter number is not updated when navigating to a new chapter. (`reader_screen.dart:458–479`)
+- [ ] NV-04 — English chapter title is cleared but title translation is not restarted after navigation; book title can also remain stale if the series changes. (`reader_screen.dart:458–480,375–390`)
+- [ ] NV-05 — Navigation polling is limited to 25 attempts at 400 ms intervals (about 10 seconds plus JS overhead), risking failures on slow pages. (`reader_screen.dart:443–488`)
+- [ ] NV-06 — Extraction starts once page progress reaches 80%; dynamic content can still be incomplete. (`reader_screen.dart:447–457`)
+- [ ] NV-07 — Next chapter background prefetch described in README is not implemented by the current navigation flow. (`README.md`, `reader_screen.dart:422–489`)
+- [ ] NV-08 — Live navigation does not restore the saved reading position for the destination chapter. (`reader_screen.dart:458–481,513–521`)
+
+## P1/P2 — Glossary and translation quality
+
+- [ ] GL-01 — Glossary sampling is limited to the first 12,000 characters, missing terms introduced later. (`translation_service.dart:60,171–175`)
+- [ ] GL-02 — Newly extracted terms are appended to the active glossary before deduplication/conflict resolution; persistence deduplicates later. (`reader_screen.dart:234–239`, `storage_service.dart:81–115`)
+- [ ] GL-03 — Glossary is persisted only after successful chapter completion; interrupted chapters can lose newly extracted terms. (`reader_screen.dart:294–303`)
+- [ ] GL-04 — First-write-wins glossary has no correction mechanism; incorrect entries can persist and influence later chapters. (`storage_service.dart:71–115`)
+- [ ] GL-05 — Extracted terms are not checked against the actual source sample; hallucinated entries can be accepted. (`translation_service.dart:199–224`, `glossary_entry.dart:39–71`)
+- [ ] GL-06 — Failed glossary extraction returns an empty result and is marked ready; a resumed attempt can skip extraction. (`translation_service.dart:203–205`, `reader_screen.dart:224–242`)
+- [ ] GL-07 — Missing book title falls back to hostname, allowing unrelated novels on one site to share a series key/glossary. (`reader_screen.dart:349–353`, `chapter.dart:74–80`)
+- [ ] GL-08 — Oversized paragraphs are split at a character boundary instead of a sentence/dialogue boundary. (`translation_engine.dart:56–68`)
+- [ ] GL-09 — Only 400 characters of previous translated context are supplied; longer narrative context may be lost. (`translation_engine.dart:35,137–145`, `translation_service.dart:298–300`)
+
+## P1/P2 — Website extraction
+
+- [ ] EX-01 — First matching selector with enough text wins; a generic container may be selected before the actual chapter body. (`extraction_js.dart:30–43`)
+- [ ] EX-02 — Minimum text length is only 40 characters; error pages, navigation text, and incomplete chapter content can pass. (`browser_screen.dart:114–122`, `reader_screen.dart:455–457`)
+- [ ] EX-03 — Text extraction from a detached cloned DOM node may fall back to textContent and lose paragraph boundaries. (`extraction_js.dart:15–28`)
+- [ ] EX-04 — Largest-element fallback can select broad wrapper elements containing unrelated website content; repeatedly cloning nested candidates is also expensive. (`extraction_js.dart:45–56`)
+- [ ] EX-05 — URL validation occurs after resolution, so fragment-only links can become absolute URLs and escape the fragment check; schemes are not allowlisted. (`extraction_js.dart:9–13,208–229`)
+- [ ] EX-06 — CAPTCHA/challenge detection is used for browser error handling but not as a gate for chapter extraction/translation. (`browser_screen.dart:101–148,172–191`, `extraction_js.dart:249–287`)
+- [ ] EX-07 — Extracted website content is included directly in model prompts without robust separation or validation; prompt injection can interfere with translation output. (`translation_engine.dart:332–358`, `translation_service.dart:187–198`)
+
+## P2 — Architecture, performance and security
+
+- [ ] AR-01 — Dio clients created per translation service are not explicitly closed/disposed. (`translation_service.dart:14–44,62–66`)
+- [ ] AR-02 — Provider-specific request parameters are not fully isolated; both providers use a shared thinking parameter shape and hard-coded model IDs. Verify compatibility rather than assuming an API rejection. (`translation_service.dart:68–85`, `ai_provider.dart:20–37`)
+- [ ] AR-03 — No common request scheduler for chapter, glossary, and title requests; rate limiting and cancellation are fragmented. (`translation_service.dart:87–144,166–206,229–266`)
+- [ ] AR-04 — Entire chapter is rendered as a single large text widget; long chapters may incur expensive layout/rebuild costs. (`reader_screen.dart:671–689`, `offline_reader_screen.dart:212–230`)
+- [ ] AR-05 — Library title backfill continues after switching away from Library and has no cancellation. (`library_screen.dart:40–99`)
+- [ ] AR-06 — Failed library title lookups are marked attempted before success, preventing retries during the same screen session. (`library_screen.dart:55–95`)
+- [ ] AR-07 — Retention cleanup is manual only, despite README describing automatic cleanup; storage may grow indefinitely. (`storage_service.dart:57–59,143–161`, `settings_screen.dart:130–159`)
+- [ ] AR-08 — Android cleartext traffic is enabled globally; unnecessary exposure for HTTPS AI endpoints, although some novel sites may require HTTP. (`android/app/src/main/AndroidManifest.xml`)
+- [ ] AR-09 — ReaderScreen tightly couples translation orchestration, glossary management, checkpoints, navigation, and lifecycle state. This increases race conditions and makes failures harder to isolate. (`reader_screen.dart`)
+
+## Suggested implementation order
+
+1. Remove the blocking glossary request from the critical startup path or bound it tightly while preserving glossary consistency.
+2. Correct the translation state machine, duplicate-start prevention, cancellation, resume, queueing, and visible progress.
+3. Validate streaming completion and surface actionable errors; bound timeouts and retries.
+4. Make checkpoints durable and versioned; distinguish complete and partial content and cache variants.
+5. Repair live/offline navigation and cache reuse.
+6. Improve glossary validation and chapter extraction.
+7. Batch UI updates, manage network resources, and separate orchestration responsibilities.
+
+**Review limitation:** This is a static review backlog, not proof that every risk is currently reproducible. The glossary startup dependency is the leading hypothesis for the reported symptom. No application code was modified.
