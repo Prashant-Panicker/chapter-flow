@@ -30,16 +30,22 @@ jobs:
           channel: stable
           flutter-version: '3.44.8'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
+      # GitHub-hosted Ubuntu runners already include Android command-line tools.
+      # Avoid setup-android@v3, which tries to install the obsolete SDK 'tools' package.
       - name: Install Android SDK packages
+        shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          : "${SDK_ROOT:?Android SDK not found on runner}"
+          SDK_MANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDK_MANAGER"
+          "$SDK_MANAGER" --sdk_root="$SDK_ROOT" --licenses < <(yes) >/dev/null
+          "$SDK_MANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Configure Flutter Android SDK
-        run: flutter config --android-sdk "$ANDROID_SDK_ROOT"
+        run: flutter config --android-sdk "$ANDROID_HOME"
 
       - name: Install dependencies
         run: flutter pub get
