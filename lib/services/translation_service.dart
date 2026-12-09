@@ -133,12 +133,15 @@ class TranslationService {
     final map = <String, dynamic>{
       'model': model,
       if (stream) 'stream': true,
-      if (maxTokens != null) 'max_tokens': maxTokens,
-      'thinking': {'type': thinkingEnabled ? 'enabled' : 'disabled'},
     };
-    if (provider.tiesTemperatureToThinking) {
-      map['temperature'] = thinkingEnabled ? 1.0 : 0.6;
+    if (provider.requiresReasoningEffort) {
+      // Kimi K3.1 Pro always reasons. Use low effort for translation and
+      // title requests; do not send the old K2 thinking or sampling fields.
+      map['reasoning_effort'] = thinkingEnabled ? 'high' : 'low';
+      if (maxTokens != null) map['max_completion_tokens'] = maxTokens;
     } else {
+      if (maxTokens != null) map['max_tokens'] = maxTokens;
+      map['thinking'] = {'type': thinkingEnabled ? 'enabled' : 'disabled'};
       map['temperature'] = thinkingEnabled ? 1.0 : 0.3;
     }
     return map;

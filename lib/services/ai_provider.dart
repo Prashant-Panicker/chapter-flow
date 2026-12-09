@@ -1,6 +1,6 @@
 /// Supported AI backends for chapter translation.
 enum AiProvider {
-  /// Moonshot Kimi (api.moonshot.ai)
+  /// Moonshot Kimi K3.1 Pro (api.moonshot.ai)
   kimi,
 
   /// DeepSeek V4.1 Flash (api.deepseek.com)
@@ -11,7 +11,7 @@ extension AiProviderX on AiProvider {
   String get displayName {
     switch (this) {
       case AiProvider.kimi:
-        return 'Kimi (Moonshot)';
+        return 'Kimi K3.1 Pro (Moonshot)';
       case AiProvider.deepseekV4Flash:
         return 'DeepSeek V4.1 Flash';
     }
@@ -20,7 +20,7 @@ extension AiProviderX on AiProvider {
   String get modelId {
     switch (this) {
       case AiProvider.kimi:
-        return 'kimi-k2.6';
+        return 'kimi-k3.1-pro';
       case AiProvider.deepseekV4Flash:
         return 'deepseek-flash';
     }
@@ -46,8 +46,8 @@ extension AiProviderX on AiProvider {
     }
   }
 
-  /// Whether temperature is locked to thinking mode (Kimi-only rule).
-  bool get tiesTemperatureToThinking {
+  /// Whether the provider uses mandatory reasoning with an effort setting.
+  bool get requiresReasoningEffort {
     return this == AiProvider.kimi;
   }
 
