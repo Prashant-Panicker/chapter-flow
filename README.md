@@ -38,8 +38,8 @@ flutter create --org com.example --project-name chapterflow --platforms=ios .
 2. In **Settings**, choose an AI provider and paste its API key.
 3. Navigate to a chapter and tap **Enter Reader**.
 4. Optionally turn on **Continuous translate**, then tap **Next** to keep
-   reading. Each chapter is translated and saved offline as you go, and the
-   following one is fetched in the background so it is ready when you reach it.
+   reading. Each chapter is loaded, translated, and saved when you navigate to
+   it. Chapters are not prefetched in the background.
 
 ## Reading
 
@@ -50,13 +50,26 @@ even if you change the text size afterwards.
 
 Text size is a single setting shared by both readers — set it once.
 
+Completed chunks are saved before translating the next chunk. Cancelled or
+failed translations show **Resume translation**, and partial offline chapters
+show **Resume in Browser** (open Reader there to continue). Checkpoints are
+reused only when source text, translation style, and chunking version match.
+Old unversioned checkpoints restart safely; older translations remain readable
+offline, but Live Reader regenerates output whose style was not recorded.
+Live Reader replaces a cached translation when its source or selected
+full/gist style changes. The library keeps the most recently saved style per URL.
+
+Glossary preparation has a 20-second deadline and falls back visibly to saved
+terms on failure. Translation requests and chapters also have deadlines; use
+Resume to continue from completed chunks. Disabling continuous translation
+changes future automatic starts; use **Cancel** to stop the active translation.
+
 ## Library
 
 The library holds one card per novel, showing the last chapter you actually
-read. Around it the app keeps a small window — the previous chapter, the current
-one, and the next — so flipping back to re-read the end of the last chapter is
-instant and never costs another translation. Anything outside that window is
-cleaned up so saved data does not grow without bound.
+read. Previously saved chapters remain available offline. Storage cleanup is
+manual in Settings: it keeps each novel's last-read chapter and its saved
+previous/next neighbors. No automatic deletion is performed.
 
 Opening a card gives you the same Prev / TOC / Next controls as the live reader.
 A chapter that is still saved opens instantly with no connection; if it is not,

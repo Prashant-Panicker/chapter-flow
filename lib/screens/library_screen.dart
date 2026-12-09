@@ -17,10 +17,9 @@ class LibraryScreen extends StatefulWidget {
 class _LibraryScreenState extends State<LibraryScreen> {
   List<Chapter> _chapters = [];
 
-  /// Series we already tried to translate, so a failed lookup is not retried
-  /// on every rebuild.
-  final Set<String> _titleAttempts = <String>{};
   bool _translatingTitles = false;
+  TranslationService? _titleTranslator;
+  bool _refreshTitlesPending = false;
 
   @override
   void initState() {
@@ -34,13 +33,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   void dispose() {
     rootTabIndex.removeListener(_onTabChanged);
+    _titleTranslator?.cancel();
     super.dispose();
   }
 
   void _onTabChanged() {
     // Library is tab index 1; IndexedStack keeps this screen's state alive
     // across tab switches, so refresh explicitly when it becomes visible.
-    if (mounted && rootTabIndex.value == 1) _refresh();
+    if (!mounted) return;
+    if (rootTabIndex.value == 1) {
+      _refresh();
+    } else {
+      _refreshTitlesPending = false;
+      _titleTranslator?.cancel();
+    }
   }
 
   void _refresh() {
@@ -52,12 +58,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
   /// under its source-language name (older entries, or entries saved while
   /// translation was unavailable) gets translated once and persisted.
   Future<void> _backfillEnglishTitles() async {
-    if (_translatingTitles) return;
+    if (_translatingTitles) {
+      _refreshTitlesPending = true;
+      return;
+    }
     final pending = _chapters
-        .where((c) =>
-            !_titleAttempts.contains(c.id) &&
-            (_needsTranslation(c.bookTitle, c.bookTitleEnglish) ||
-                _needsTranslation(c.chapterTitle, c.chapterTitleEnglish)))
+        .where(
+          (c) => (_needsTranslation(c.bookTitle, c.bookTitleEnglish) ||
+              _needsTranslation(c.chapterTitle, c.chapterTitleEnglish)),
+        )
         .toList();
     if (pending.isEmpty) return;
 
@@ -66,15 +75,19 @@ class _LibraryScreenState extends State<LibraryScreen> {
       final provider = await StorageService.instance.getAiProvider();
       final apiKey = await StorageService.instance.getApiKeyFor(provider);
       if (apiKey == null || apiKey.isEmpty) return;
+      if (!mounted || rootTabIndex.value != 1) return;
       final translator = TranslationService(apiKey: apiKey, provider: provider);
+      _titleTranslator = translator;
       var changed = false;
       for (final chapter in pending) {
-        _titleAttempts.add(chapter.id);
+        if (!mounted || rootTabIndex.value != 1) return;
         if (_needsTranslation(chapter.bookTitle, chapter.bookTitleEnglish)) {
           final english = await translator.translateTitle(chapter.bookTitle);
           if (english.isNotEmpty) {
-            await StorageService.instance
-                .setSeriesEnglishTitle(chapter.seriesKey, english);
+            await StorageService.instance.setSeriesEnglishTitle(
+              chapter.seriesKey,
+              english,
+            );
             changed = true;
           }
         }
@@ -84,18 +97,36 @@ class _LibraryScreenState extends State<LibraryScreen> {
         )) {
           final english = await translator.translateTitle(chapter.chapterTitle);
           if (english.isNotEmpty) {
-            await StorageService.instance
-                .setChapterEnglishTitle(chapter.id, english);
+            await StorageService.instance.setChapterEnglishTitle(
+              chapter.id,
+              english,
+            );
             changed = true;
           }
         }
       }
       if (!mounted || !changed) return;
       setState(() => _chapters = StorageService.instance.libraryEntries());
+    } on TranslationCancelledException {
+      // Leaving Library cancels its optional title lookups.
     } catch (_) {
-      // Titles stay in the source language until the next visit.
+      if (mounted && rootTabIndex.value == 1) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Could not translate library titles. Pull to refresh to retry.',
+            ),
+          ),
+        );
+      }
     } finally {
+      _titleTranslator?.dispose();
+      _titleTranslator = null;
       if (mounted) setState(() => _translatingTitles = false);
+      if (mounted && rootTabIndex.value == 1 && _refreshTitlesPending) {
+        _refreshTitlesPending = false;
+        _refresh();
+      }
     }
   }
 
@@ -267,7 +298,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                             ),
                             const SizedBox(height: 6),
                             Text(
-                              _urlSubtext(chapter.url),
+                              '${chapter.isFullyTranslated ? '' : 'Partial translation · '}'
+                              '${_urlSubtext(chapter.url)}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(

@@ -1,0 +1,144 @@
+import 'dart:io';
+
+import 'package:chapterflow/models/chapter.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
+
+void main() {
+  test('cached translations must match source text and requested mode', () {
+    final chapter = _chapter();
+    expect(chapter.canReuseTranslation('source', 'full'), isTrue);
+    expect(chapter.canReuseTranslation('revised source', 'full'), isFalse);
+    expect(chapter.canReuseTranslation('source', 'gist'), isFalse);
+  });
+
+  test('resumes only versioned checkpoints with exact translated part counts',
+      () {
+    final checkpoint = _chapter().copyWith(
+      completedSourceChunks: 1,
+      checkpointParts: ['first part'],
+      checkpointVersion: Chapter.currentCheckpointVersion,
+    );
+    expect(checkpoint.canReuseTranslation('source', 'full'), isTrue);
+    expect(
+        checkpoint
+            .copyWith(checkpointVersion: 0)
+            .canReuseTranslation('source', 'full'),
+        isFalse);
+    expect(
+        checkpoint
+            .copyWith(completedSourceChunks: 2)
+            .canReuseTranslation('source', 'full'),
+        isFalse);
+  });
+
+  test('missing titles do not share glossary keys across unrelated URLs', () {
+    final a = _chapter();
+    final b = Chapter(
+      id: 'https://test.invalid/b',
+      url: 'https://test.invalid/b',
+      bookTitle: 'test.invalid',
+      chapterTitle: 'b',
+      rawText: 'source',
+      translatedText: 'English',
+      savedAt: a.savedAt,
+      lastReadAt: a.lastReadAt,
+      sourceDomain: 'test.invalid',
+    );
+    expect(a.seriesKey, isNot(b.seriesKey));
+  });
+
+  test('new cache metadata survives a Hive disk round trip', () async {
+    final directory =
+        await Directory.systemTemp.createTemp('chapterflow-test-');
+    Hive.init(directory.path);
+    Hive.registerAdapter(ChapterAdapter());
+    try {
+      var box = await Hive.openBox<Chapter>('chapters');
+      await box.put(
+        'chapter',
+        _chapter().copyWith(
+          translationMode: 'gist',
+          checkpointVersion: Chapter.currentCheckpointVersion,
+          completedSourceChunks: 1,
+          checkpointParts: ['part'],
+        ),
+      );
+      await box.close();
+      box = await Hive.openBox<Chapter>('chapters');
+      final restored = box.get('chapter')!;
+      expect(restored.translationMode, 'gist');
+      expect(restored.checkpointParts, ['part']);
+      expect(restored.canReuseTranslation('source', 'gist'), isTrue);
+    } finally {
+      await Hive.close();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('legacy saved chapters remain readable without new metadata', () async {
+    final directory =
+        await Directory.systemTemp.createTemp('chapterflow-legacy-');
+    Hive.init(directory.path);
+    Hive.registerAdapter<Chapter>(_LegacyChapterAdapter(), override: true);
+    try {
+      var box = await Hive.openBox<Chapter>('legacy');
+      await box.put('chapter', _chapter());
+      await box.close();
+      Hive.registerAdapter<Chapter>(ChapterAdapter(), override: true);
+      box = await Hive.openBox<Chapter>('legacy');
+      final restored = box.get('chapter')!;
+      expect(restored.isFullyTranslated, isTrue);
+      expect(restored.canReuseTranslation('source', 'full'), isFalse);
+      expect(restored.translationMode, 'legacy');
+      expect(restored.checkpointVersion, 0);
+    } finally {
+      await Hive.close();
+      await directory.delete(recursive: true);
+    }
+  });
+}
+
+class _LegacyChapterAdapter extends ChapterAdapter {
+  @override
+  void write(BinaryWriter writer, Chapter chapter) {
+    final fields = <dynamic>[
+      chapter.id,
+      chapter.url,
+      chapter.bookTitle,
+      chapter.chapterTitle,
+      chapter.rawText,
+      chapter.translatedText,
+      chapter.scrollPosition,
+      chapter.savedAt,
+      chapter.lastReadAt,
+      chapter.sourceDomain,
+      chapter.prevUrl,
+      chapter.nextUrl,
+      chapter.tocUrl,
+      chapter.bookTitleEnglish,
+      chapter.chapterNumber,
+      chapter.chapterTitleEnglish,
+      chapter.completedSourceChunks,
+      chapter.checkpointParts,
+    ];
+    writer.writeByte(fields.length);
+    for (var i = 0; i < fields.length; i++) {
+      writer
+        ..writeByte(i)
+        ..write(fields[i]);
+    }
+  }
+}
+
+Chapter _chapter() => Chapter(
+      id: 'https://test.invalid/a',
+      url: 'https://test.invalid/a',
+      bookTitle: 'test.invalid',
+      chapterTitle: 'a',
+      rawText: 'source',
+      translatedText: 'English',
+      savedAt: DateTime(2026),
+      lastReadAt: DateTime(2026),
+      sourceDomain: 'test.invalid',
+    );

@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import '../main.dart' show rootTabIndex;
+import '../main.dart' show browserNavigationUrl, rootTabIndex;
 import '../models/chapter.dart';
 import '../services/storage_service.dart';
 import '../theme/app_theme.dart';
@@ -117,13 +117,19 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
       return;
     }
 
+    await _openInBrowser(
+        url, '$label is not saved offline — opening in Browser.');
+  }
+
+  Future<void> _openInBrowser(String url, String message) async {
     await StorageService.instance.setLastUrl(url);
     if (!mounted) return;
+    browserNavigationUrl.value = url;
     ScaffoldMessenger.of(context)
       ..removeCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
-          content: Text('$label is not saved offline — opening in Browser.'),
+          content: Text(message),
           duration: const Duration(seconds: 3),
         ),
       );
@@ -209,31 +215,56 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
           ),
         ],
       ),
-      body: SelectionArea(
-        child: SingleChildScrollView(
-          controller: _scrollController,
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 40),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 720),
-              child: Text(
-                _text,
-                style: TextStyle(
-                  fontSize: _fontSize,
-                  height: 1.7,
-                  color: AppTheme.textPrimary,
-                  letterSpacing: 0.15,
+      body: Column(
+        children: [
+          if (!widget.chapter.isFullyTranslated)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                children: [
+                  const Text(
+                      'Partial translation saved. The chapter is not complete.'),
+                  TextButton.icon(
+                    onPressed: () => _openInBrowser(
+                      widget.chapter.url,
+                      'Open Reader in Browser to resume this translation.',
+                    ),
+                    icon: const Icon(Icons.play_arrow),
+                    label: const Text('Resume in Browser'),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: SelectionArea(
+              child: SingleChildScrollView(
+                controller: _scrollController,
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 40),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 720),
+                    child: Text(
+                      _text,
+                      style: TextStyle(
+                        fontSize: _fontSize,
+                        height: 1.7,
+                        color: AppTheme.textPrimary,
+                        letterSpacing: 0.15,
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),
           ),
-        ),
+        ],
       ),
       bottomNavigationBar: ReaderNavBar(
         hasPrev: (widget.chapter.prevUrl ?? '').isNotEmpty,
         hasNext: (widget.chapter.nextUrl ?? '').isNotEmpty,
         hasToc: (widget.chapter.tocUrl ?? '').isNotEmpty,
-        onPrev: () => _follow(widget.chapter.prevUrl, label: 'Previous chapter'),
+        onPrev: () =>
+            _follow(widget.chapter.prevUrl, label: 'Previous chapter'),
         onNext: () => _follow(widget.chapter.nextUrl, label: 'Next chapter'),
         onToc: () => _follow(widget.chapter.tocUrl, label: 'Contents'),
         autoTranslateEnabled: _continuousEnabled,
