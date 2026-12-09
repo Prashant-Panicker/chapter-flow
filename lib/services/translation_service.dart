@@ -135,9 +135,9 @@ class TranslationService {
       if (stream) 'stream': true,
     };
     if (provider.requiresReasoningEffort) {
-      // Kimi K3.1 Pro always reasons. Use low effort for translation and
-      // title requests; do not send the old K2 thinking or sampling fields.
-      map['reasoning_effort'] = thinkingEnabled ? 'high' : 'low';
+      // Kimi K3.1 Pro always reasons. Keep effort low for every request
+      // to minimize translation latency and reasoning-token costs.
+      map['reasoning_effort'] = 'low';
       if (maxTokens != null) map['max_completion_tokens'] = maxTokens;
     } else {
       if (maxTokens != null) map['max_tokens'] = maxTokens;
