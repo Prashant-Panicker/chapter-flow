@@ -9,11 +9,11 @@
 - [ ] TR-03 — Global static translation queue: stalled chapter operations block subsequent translation requests across service instances; cancellation of a queued job does not immediately remove it. (`translation_service.dart:46–49,229–266`)
 - [ ] TR-04 — No resume/retry button when partial translated text exists; manual retry is available only when translated text is empty. (`reader_screen.dart:559–563,650–659`)
 - [ ] TR-05 — Concurrent title and glossary requests can contend for provider rate limits; neither goes through the chapter queue. (`reader_screen.dart:108–109,375–390`)
-- [ ] TR-06 — Duplicate-start race: no in-flight guard before awaiting translator construction; rapid actions or preference initialization may launch overlapping attempts. (`reader_screen.dart:139–166,195–210`)
+- [x] TR-06 — Duplicate-start race: no in-flight guard before awaiting translator construction; rapid actions or preference initialization may launch overlapping attempts. (`reader_screen.dart:139–166,195–210`)
 - [ ] TR-07 — Background resume race: if cancellation is still finishing when the app resumes, the resume condition is false and there is no subsequent automatic restart. (`reader_screen.dart:112–137,304–315`)
-- [ ] TR-08 — Fragile SSE parsing: accepts only lines beginning with `data: `; malformed events and error payloads are silently ignored. (`translation_engine.dart:373–392`)
-- [ ] TR-09 — Incomplete streams accepted as successful: non-empty output is returned even if the stream ends without a normal completion signal. (`translation_engine.dart:373–398`)
-- [ ] TR-10 — No finish_reason validation: token-limit truncation or abnormal termination can be saved as completed translation. (`translation_engine.dart:383–398`)
+- [x] TR-08 — Fragile SSE parsing: accepts only lines beginning with `data: `; malformed events and error payloads are silently ignored. (`translation_engine.dart:373–392`)
+- [x] TR-09 — Incomplete streams accepted as successful: non-empty output is returned even if the stream ends without a normal completion signal. (`translation_engine.dart:373–398`)
+- [x] TR-10 — No finish_reason validation: token-limit truncation or abnormal termination can be saved as completed translation. (`translation_engine.dart:383–398`)
 - [ ] TR-11 — No explicit output token budget for chapter translation; output depends on provider defaults. (`translation_engine.dart:346–358`)
 - [ ] TR-12 — Long retry waits: retry headers permit waits of up to 300 seconds per retry; no visible retry countdown/status. (`translation_engine.dart:158–187,261–306`)
 - [ ] TR-13 — No overall translation deadline; per-request timeouts do not bound the entire chapter operation. (`translation_service.dart:20–28,268–324`)
@@ -32,18 +32,18 @@
 - [ ] CP-05 — Throttled checkpoint writes can lose recent completed chunks on abrupt termination. (`reader_screen.dart:259–279`)
 - [ ] CP-06 — Generic translation errors do not flush the latest checkpoint. (`reader_screen.dart:304–315`)
 - [ ] CP-07 — In-memory checkpoints are cleared before final save succeeds, reducing recovery options if persistence fails. (`reader_screen.dart:290–293`)
-- [ ] CP-08 — Saving a new Chapter object without preserving existing scrollPosition resets reading progress. (`reader_screen.dart:392–419`, `chapter.dart:57`)
+- [x] CP-08 — Saving a new Chapter object without preserving existing scrollPosition resets reading progress. (`reader_screen.dart:392–419`, `chapter.dart:57`)
 
 ## P1 — Navigation and chapter loading
 
-- [ ] NV-01 — Live Prev/Next navigation does not check cached chapters before retranslation. (`reader_screen.dart:439–481`)
-- [ ] NV-02 — Offline-to-browser handoff only persists a URL and switches tabs; the already-mounted Browser WebView is not instructed to load that URL. (`offline_reader_screen.dart:120–132`, `browser_screen.dart:40–64`, `main.dart:156–169`)
-- [ ] NV-03 — Chapter number is not updated when navigating to a new chapter. (`reader_screen.dart:458–479`)
-- [ ] NV-04 — English chapter title is cleared but title translation is not restarted after navigation; book title can also remain stale if the series changes. (`reader_screen.dart:458–480,375–390`)
+- [x] NV-01 — Live Prev/Next navigation does not check cached chapters before retranslation. (`reader_screen.dart:439–481`)
+- [x] NV-02 — Offline-to-browser handoff only persists a URL and switches tabs; the already-mounted Browser WebView is not instructed to load that URL. (`offline_reader_screen.dart:120–132`, `browser_screen.dart:40–64`, `main.dart:156–169`)
+- [x] NV-03 — Chapter number is not updated when navigating to a new chapter. (`reader_screen.dart:458–479`)
+- [x] NV-04 — English chapter title is cleared but title translation is not restarted after navigation; book title can also remain stale if the series changes. (`reader_screen.dart:458–480,375–390`)
 - [ ] NV-05 — Navigation polling is limited to 25 attempts at 400 ms intervals (about 10 seconds plus JS overhead), risking failures on slow pages. (`reader_screen.dart:443–488`)
 - [ ] NV-06 — Extraction starts once page progress reaches 80%; dynamic content can still be incomplete. (`reader_screen.dart:447–457`)
 - [ ] NV-07 — Next chapter background prefetch described in README is not implemented by the current navigation flow. (`README.md`, `reader_screen.dart:422–489`)
-- [ ] NV-08 — Live navigation does not restore the saved reading position for the destination chapter. (`reader_screen.dart:458–481,513–521`)
+- [x] NV-08 — Live navigation does not restore the saved reading position for the destination chapter. (`reader_screen.dart:458–481,513–521`)
 
 ## P1/P2 — Glossary and translation quality
 
@@ -63,7 +63,7 @@
 - [ ] EX-02 — Minimum text length is only 40 characters; error pages, navigation text, and incomplete chapter content can pass. (`browser_screen.dart:114–122`, `reader_screen.dart:455–457`)
 - [ ] EX-03 — Text extraction from a detached cloned DOM node may fall back to textContent and lose paragraph boundaries. (`extraction_js.dart:15–28`)
 - [ ] EX-04 — Largest-element fallback can select broad wrapper elements containing unrelated website content; repeatedly cloning nested candidates is also expensive. (`extraction_js.dart:45–56`)
-- [ ] EX-05 — URL validation occurs after resolution, so fragment-only links can become absolute URLs and escape the fragment check; schemes are not allowlisted. (`extraction_js.dart:9–13,208–229`)
+- [x] EX-05 — URL validation occurs after resolution, so fragment-only links can become absolute URLs and escape the fragment check; schemes are not allowlisted. (`extraction_js.dart:9–13,208–229`)
 - [ ] EX-06 — CAPTCHA/challenge detection is used for browser error handling but not as a gate for chapter extraction/translation. (`browser_screen.dart:101–148,172–191`, `extraction_js.dart:249–287`)
 - [ ] EX-07 — Extracted website content is included directly in model prompts without robust separation or validation; prompt injection can interfere with translation output. (`translation_engine.dart:332–358`, `translation_service.dart:187–198`)
 

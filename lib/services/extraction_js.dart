@@ -8,7 +8,9 @@ const String kExtractChapterJs = r"""
 (function () {
   function abs(href) {
     if (!href) return null;
-    try { return new URL(href, document.location.href).toString(); }
+    var value = href.trim();
+    if (!value || value.charAt(0) === '#') return null;
+    try { return new URL(value, document.location.href).toString(); }
     catch (e) { return null; }
   }
 
@@ -224,8 +226,13 @@ const String kExtractChapterJs = r"""
   // Avoid treating javascript: or empty anchors as navigation.
   function sane(u) {
     if (!u) return null;
-    if (/^(javascript:|#|mailto:)/i.test(u)) return null;
-    return u;
+    try {
+      var parsed = new URL(u, document.location.href);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      return parsed.toString();
+    } catch (e) {
+      return null;
+    }
   }
 
   return JSON.stringify({

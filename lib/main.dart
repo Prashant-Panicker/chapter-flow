@@ -60,6 +60,7 @@ class ChapterFlowApp extends StatelessWidget {
 /// InheritedWidget or Provider) instead of module-level global to reduce
 /// implicit coupling between screens.
 final ValueNotifier<int> rootTabIndex = ValueNotifier<int>(0);
+final ValueNotifier<String?> browserNavigationUrl = ValueNotifier<String?>(null);
 
 class RootShell extends StatefulWidget {
   const RootShell({super.key, this.startupError});

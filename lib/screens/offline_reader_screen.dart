@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import '../main.dart' show rootTabIndex;
+import '../main.dart' show browserNavigationUrl, rootTabIndex;
 import '../models/chapter.dart';
 import '../services/storage_service.dart';
 import '../theme/app_theme.dart';
@@ -119,6 +119,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
 
     await StorageService.instance.setLastUrl(url);
     if (!mounted) return;
+    browserNavigationUrl.value = url;
     ScaffoldMessenger.of(context)
       ..removeCurrentSnackBar()
       ..showSnackBar(

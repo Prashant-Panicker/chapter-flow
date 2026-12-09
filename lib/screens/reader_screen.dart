@@ -67,7 +67,9 @@ class _ReaderScreenState extends State<ReaderScreen>
   bool _continuousEnabled = false;
   bool _busy = false;
   bool _translating = false;
+  bool _translationStarting = false;
   int _translationAttemptId = 0; // Per-attempt token to prevent state races
+  int _titleResolutionId = 0;
   bool _cancelRequested = false;
   bool _resumeTranslation = false;
   TranslationService? _activeTranslator;
@@ -196,8 +198,15 @@ class _ReaderScreenState extends State<ReaderScreen>
     bool force = false,
     bool keepCheckpoint = false,
   }) async {
-    final translator = await _buildTranslator();
-    if (translator == null || !mounted) return;
+    if (_translationStarting || _translating) return;
+    _translationStarting = true;
+    TranslationService? translator;
+    try {
+      translator = await _buildTranslator();
+    } finally {
+      _translationStarting = false;
+    }
+    if (translator == null || !mounted || _translating) return;
 
     // Increment attempt ID to prevent state races from stale attempts
     _translationAttemptId++;
@@ -373,17 +382,26 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   Future<void> _resolveEnglishTitles() async {
+    final resolutionId = ++_titleResolutionId;
+    final bookTitle = _sourceBookTitle;
+    final chapterTitle = _sourceChapterTitle;
     final translator = await _buildTranslator(showMissingKeyMessage: false);
-    if (translator == null) return;
-    if (_sourceBookTitle.isNotEmpty && _englishBookTitle == null) {
-      final english = await translator.translateTitle(_sourceBookTitle);
-      if (mounted && english.isNotEmpty) {
+    if (translator == null || !mounted || resolutionId != _titleResolutionId) {
+      return;
+    }
+    if (bookTitle.isNotEmpty && _englishBookTitle == null) {
+      final english = await translator.translateTitle(bookTitle);
+      if (mounted &&
+          resolutionId == _titleResolutionId &&
+          english.isNotEmpty) {
         setState(() => _englishBookTitle = english);
       }
     }
-    if (_sourceChapterTitle.isNotEmpty) {
-      final english = await translator.translateTitle(_sourceChapterTitle);
-      if (mounted && english.isNotEmpty) {
+    if (chapterTitle.isNotEmpty && _englishChapterTitle == null) {
+      final english = await translator.translateTitle(chapterTitle);
+      if (mounted &&
+          resolutionId == _titleResolutionId &&
+          english.isNotEmpty) {
         setState(() => _englishChapterTitle = english);
       }
     }
@@ -395,6 +413,14 @@ class _ReaderScreenState extends State<ReaderScreen>
   }) async {
     if (_translatedText.isEmpty) return;
     final uri = Uri.tryParse(_url);
+    final existing = StorageService.instance.getChapter(_url);
+    final double scrollPosition = _scrollController.hasClients &&
+            _scrollController.position.maxScrollExtent > 0
+        ? (_scrollController.offset /
+                _scrollController.position.maxScrollExtent)
+            .clamp(0.0, 1.0)
+            .toDouble()
+        : existing?.scrollPosition ?? 0.0;
     await StorageService.instance.saveChapter(
       Chapter(
         id: _url,
@@ -407,6 +433,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         chapterNumber: _chapterNumber,
         rawText: _rawText,
         translatedText: _translatedText,
+        scrollPosition: scrollPosition,
         savedAt: DateTime.now(),
         lastReadAt: DateTime.now(),
         sourceDomain: uri?.host ?? '',
@@ -455,29 +482,50 @@ class _ReaderScreenState extends State<ReaderScreen>
         final data = parseExtractResult(raw);
         final bodyText = (data['bodyText'] as String? ?? '').trim();
         if (bodyText.length >= 40) {
+          final bookTitle = _normalizeBookTitle(data['bookTitle'] as String?);
+          final bookChanged = bookTitle != _sourceBookTitle;
+          final savedChapter = StorageService.instance.getChapter(currentUrl);
+          final reusableChapter =
+              savedChapter?.rawText == bodyText ? savedChapter : null;
+          final savedParts = reusableChapter?.checkpointParts;
+          final hasCheckpoint =
+              (reusableChapter?.completedSourceChunks ?? 0) > 0 &&
+                  savedParts != null &&
+                  savedParts.isNotEmpty;
           setState(() {
             _url = currentUrl;
             _pageTitle = data['pageTitle'] as String? ?? '';
             _rawText = bodyText;
+            _chapterNumber = (data['chapterNumber'] as String?)?.trim();
+            if (_chapterNumber?.isEmpty ?? true) _chapterNumber = null;
             _prevUrl = data['prevUrl'] as String?;
             _nextUrl = data['nextUrl'] as String?;
             _tocUrl = data['tocUrl'] as String?;
             _sourceChapterTitle =
                 _normalizeChapterTitle(data['chapterTitle'] as String?);
-            _sourceBookTitle =
-                _normalizeBookTitle(data['bookTitle'] as String?);
-            _englishChapterTitle = null;
-            _translatedText = '';
+            _sourceBookTitle = bookTitle;
+            if (bookChanged) {
+              _englishBookTitle = reusableChapter?.bookTitleEnglish;
+            }
+            _englishChapterTitle = reusableChapter?.chapterTitleEnglish;
+            _translatedText = reusableChapter?.translatedText ?? '';
             _busy = false;
             // A new chapter has nothing in common with the last one's
             // checkpoint or glossary — discard both.
-            _checkpointChunks = 0;
-            _completedParts = [];
+            _checkpointChunks =
+                hasCheckpoint ? reusableChapter!.completedSourceChunks : 0;
+            _completedParts =
+                hasCheckpoint ? List<String>.from(savedParts!) : [];
             _glossary = [];
             _glossaryReady = false;
             _pendingGlossary = [];
           });
-          if (_continuousEnabled) await _startTranslation();
+          _restoreProgress(reusableChapter?.scrollPosition ?? 0);
+          _resolveEnglishTitles();
+          if (_continuousEnabled &&
+              (reusableChapter == null || !reusableChapter.isFullyTranslated)) {
+            await _startTranslation(keepCheckpoint: true);
+          }
           return;
         }
       } catch (_) {}
@@ -511,12 +559,12 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   void _restoreProgress(double fraction) {
-    if (fraction <= 0) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) return;
       final max = _scrollController.position.maxScrollExtent;
-      if (max <= 0) return;
-      _scrollController.jumpTo((fraction * max).clamp(0, max));
+      final double target =
+          max <= 0 ? 0.0 : (fraction * max).clamp(0.0, max).toDouble();
+      _scrollController.jumpTo(target);
     });
   }
 

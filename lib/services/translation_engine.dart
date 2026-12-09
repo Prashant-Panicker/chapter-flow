@@ -365,6 +365,8 @@ class TranslationEngine {
     );
 
     final buffer = StringBuffer();
+    var sawDone = false;
+    var sawNormalFinish = false;
     final stream = response.data!.stream
         .cast<List<int>>()
         .transform(utf8.decoder)
@@ -375,25 +377,51 @@ class TranslationEngine {
         throw TranslationCancelledException();
       }
       if (line.isEmpty) continue;
-      if (!line.startsWith('data: ')) continue;
+      if (!line.startsWith('data:')) continue;
 
-      final data = line.substring(6).trim();
-      if (data == '[DONE]') break;
+      final data = line.substring(5).trimLeft();
+      if (data.isEmpty) continue;
+      if (data == '[DONE]') {
+        sawDone = true;
+        break;
+      }
 
-      try {
-        final json = jsonDecode(data) as Map<String, dynamic>;
-        final delta = json['choices']?[0]?['delta'];
-        final content = delta?['content'] as String?;
-        if (content != null && content.isNotEmpty) {
-          buffer.write(content);
-          onStreamProgress(buffer.toString());
+      final decoded = jsonDecode(data);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Invalid streaming response event');
+      }
+      final error = decoded['error'];
+      if (error != null) {
+        throw StateError('Streaming API error: $error');
+      }
+      final choices = decoded['choices'];
+      if (choices is! List || choices.isEmpty || choices.first is! Map) {
+        throw const FormatException('Streaming response has no choices');
+      }
+      final choice = choices.first as Map;
+      final finishReason = choice['finish_reason'];
+      if (finishReason != null) {
+        if (finishReason != 'stop') {
+          throw StateError(
+            'Translation ended with finish reason: $finishReason',
+          );
         }
-      } catch (_) {}
+        sawNormalFinish = true;
+      }
+      final delta = choice['delta'];
+      final content = delta is Map ? delta['content'] as String? : null;
+      if (content != null && content.isNotEmpty) {
+        buffer.write(content);
+        onStreamProgress(buffer.toString());
+      }
     }
 
     final result = buffer.toString().trim();
     if (result.isEmpty) {
       throw StateError('Empty response from ${provider.displayName} API');
+    }
+    if (!sawDone && !sawNormalFinish) {
+      throw StateError('Incomplete response from ${provider.displayName} API');
     }
     return result;
   }

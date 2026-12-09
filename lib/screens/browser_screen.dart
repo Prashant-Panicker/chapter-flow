@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
-import '../main.dart' show rootTabIndex;
+import '../main.dart' show browserNavigationUrl, rootTabIndex;
 import '../services/extraction_js.dart';
 import '../services/js_result.dart';
 import '../services/storage_service.dart';
@@ -40,15 +40,31 @@ class _BrowserScreenState extends State<BrowserScreen> {
   @override
   void initState() {
     super.initState();
+    browserNavigationUrl.addListener(_loadRequestedUrl);
     _restoreLastUrl();
   }
 
   @override
   void dispose() {
+    browserNavigationUrl.removeListener(_loadRequestedUrl);
     _addressController.dispose();
     _addressFocusNode.dispose();
     _progress.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadRequestedUrl() async {
+    final target = browserNavigationUrl.value;
+    final controller = _controller;
+    if (target == null || controller == null) return;
+    browserNavigationUrl.value = null;
+    try {
+      await controller.loadUrl(
+        urlRequest: URLRequest(url: WebUri(target)),
+      );
+    } catch (_) {
+      _showSnack('Could not open chapter in Browser.');
+    }
   }
 
   Future<void> _restoreLastUrl() async {
@@ -352,6 +368,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                     ),
                     onWebViewCreated: (controller) {
                       _controller = controller;
+                      _loadRequestedUrl();
                     },
                     onLoadStart: (controller, url) {
                       if (!mounted) return;
