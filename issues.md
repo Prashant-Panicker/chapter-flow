@@ -129,7 +129,7 @@ and batched output. Local browser fixtures check paragraph preservation,
 selector preference, and navigation URL filtering. Provider compatibility and
 real-site readiness remain unverified.
 
-**Pre-existing validation blocker:** The complete suite also reproduces a
-Settings `ListTile`/`DecoratedBox` Material-ancestor assertion in the unchanged
-baseline app smoke test on Flutter 3.44.8. It is not caused by these fixes and
-was left unchanged; the focused regression tests pass.
+**Settings smoke-test failure (fixed):** The app smoke test failed on Flutter
+3.44.8 with a `ListTile`/`DecoratedBox` Material-ancestor assertion that also
+occurred on the unchanged baseline. Settings section cards now paint through
+`Material`, so ListTile ink is visible. The full suite now passes.
