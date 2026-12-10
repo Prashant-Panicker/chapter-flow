@@ -6,6 +6,7 @@ import 'package:chapterflow/models/glossary_entry.dart';
 import 'package:chapterflow/screens/offline_reader_screen.dart';
 import 'package:chapterflow/screens/reader_screen.dart';
 import 'package:chapterflow/services/translation_service.dart';
+import 'package:chapterflow/services/next_chapter_prefetch.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -73,6 +74,56 @@ void main() {
     expect(find.text('Resume translation'), findsNothing);
   });
 
+  testWidgets('auto prefetches one chapter and Next joins the in-flight job',
+      (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final pending = Completer<String>();
+    var translations = 0;
+    var fetched = 0;
+    const nextUrl = 'https://test.invalid/chapter/2';
+    Future<TranslationService?> build() async => _Translator(
+          translate: (_, __, ___) {
+            translations++;
+            return translations == 1
+                ? Future.value('Current translation')
+                : pending.future;
+          },
+        );
+    await tester.pumpWidget(MaterialApp(
+      home: ReaderScreen(
+        url: 'https://test.invalid/chapter/1',
+        pageTitle: 'Chapter 1',
+        bodyText: 'current source',
+        bookTitle: 'Book',
+        nextUrl: nextUrl,
+        webViewController: _Controller(),
+        translatorBuilder: build,
+        prefetchPageLoader: (url) async {
+          fetched++;
+          expect(url, nextUrl);
+          return const PrefetchPage(nextUrl, {
+            'bookTitle': 'Book',
+            'chapterTitle': 'Chapter 2',
+            'chapterNumber': '2',
+            'bodyText': 'A different chapter with enough source text to be extracted.',
+          });
+        },
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Current translation'), findsOneWidget);
+    expect(fetched, 1);
+    expect(translations, 2);
+    await tester.tap(find.byTooltip('Next chapter'));
+    await tester.pump();
+    expect(translations, 2);
+    pending.complete('Prepared next translation');
+    await tester.pumpAndSettle();
+    expect(find.text('Prepared next translation'), findsOneWidget);
+    expect(translations, 2);
+    expect(fetched, 1);
+  });
+
   testWidgets(
       'partial offline chapters identify incompleteness and offer resume',
       (tester) async {
@@ -114,7 +165,10 @@ Widget _reader(Future<TranslationService?> Function() build) => MaterialApp(
 
 class _Controller implements InAppWebViewController {
   @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+  dynamic noSuchMethod(Invocation invocation) {
+    if (invocation.memberName == #loadUrl) return Future<void>.value();
+    return super.noSuchMethod(invocation);
+  }
 }
 
 class _Translator extends TranslationService {

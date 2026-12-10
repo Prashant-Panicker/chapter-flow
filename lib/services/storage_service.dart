@@ -130,6 +130,8 @@ class StorageService {
     if (!_initialized) return const [];
     final latest = <String, Chapter>{};
     for (final c in _chaptersBox.values) {
+      // Prefetch uses the Unix epoch until the reader actually opens a chapter.
+      if (c.lastReadAt.millisecondsSinceEpoch == 0) continue;
       final existing = latest[c.seriesKey];
       if (existing == null || c.lastReadAt.isAfter(existing.lastReadAt)) {
         latest[c.seriesKey] = c;
