@@ -114,7 +114,7 @@ void main() {
     expect(find.text('Current translation'), findsOneWidget);
     expect(fetched, 1);
     expect(translations, 2);
-    await tester.tap(find.byTooltip('Next chapter'));
+    await tester.tap(find.byTooltip('Next'));
     await tester.pump();
     expect(translations, 2);
     pending.complete('Prepared next translation');
@@ -122,6 +122,66 @@ void main() {
     expect(find.text('Prepared next translation'), findsOneWidget);
     expect(translations, 2);
     expect(fetched, 1);
+  });
+
+  testWidgets('switching Auto off cancels the next chapter fetch',
+      (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final pending = Completer<PrefetchPage>();
+    var translations = 0;
+    var fetched = 0;
+    const nextUrl = 'https://test.invalid/chapter/2';
+    Future<TranslationService?> build() async => _Translator(
+          translate: (_, __, ___) async {
+            translations++;
+            return 'Current translation';
+          },
+        );
+    await tester.pumpWidget(MaterialApp(
+      home: ReaderScreen(
+        url: 'https://test.invalid/chapter/1',
+        pageTitle: 'Chapter 1',
+        bodyText: 'current source',
+        bookTitle: 'Book',
+        nextUrl: nextUrl,
+        webViewController: _Controller(),
+        translatorBuilder: build,
+        prefetchPageLoader: (_) {
+          fetched++;
+          return pending.future;
+        },
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(fetched, 1);
+    expect(translations, 1);
+    await tester.tap(find.byTooltip('Turn auto-translate off'));
+    await tester.pumpAndSettle();
+    pending.complete(const PrefetchPage(nextUrl, {
+      'bookTitle': 'Book',
+      'chapterTitle': 'Chapter 2',
+      'bodyText': 'A different chapter with enough source text to be extracted.',
+    }));
+    await tester.pumpAndSettle();
+    expect(translations, 1);
+    expect(find.text('Current translation'), findsOneWidget);
+    expect(find.text('Next chapter ready'), findsNothing);
+  });
+
+  test('prefetch restricts navigation to distinct HTTP(S) same-origin pages', () {
+    const source = 'https://test.invalid/chapter/1';
+    expect(NextChapterPrefetch.canPrefetch(
+      source, 'https://test.invalid/chapter/2'), isTrue);
+    for (final target in [
+      source,
+      '$source#part',
+      'https://other.invalid/chapter/2',
+      'http://test.invalid/chapter/2',
+      'https://test.invalid:444/chapter/2',
+      'javascript:alert(1)',
+    ]) {
+      expect(NextChapterPrefetch.canPrefetch(source, target), isFalse);
+    }
   });
 
   testWidgets(
