@@ -4,6 +4,7 @@ on:
   push:
     branches-ignore:
       - main
+      - feature/next-chapter-prefetch
 
 permissions:
   contents: read
