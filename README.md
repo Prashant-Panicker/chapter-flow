@@ -37,9 +37,13 @@ flutter create --org com.example --project-name chapterflow --platforms=ios .
    in and solve any CAPTCHA yourself — the app never automates that.
 2. In **Settings**, choose an AI provider and paste its API key.
 3. Navigate to a chapter and tap **Enter Reader**.
-4. Optionally turn on **Continuous translate**, then tap **Next** to keep
-   reading. Each chapter is loaded, translated, and saved when you navigate to
-   it. Chapters are not prefetched in the background.
+4. Turn on **Continuous translate**. Once the current chapter is translated,
+   the live reader fetches and translates one next chapter in a separate
+   headless WebView while you read. Tap **Next** to open the prepared chapter
+   or join its in-progress translation. If prefetch fails, normal navigation
+   and translation still work. No further chapter is prefetched until you
+   actually open the next one. Turning Auto off cancels prefetch; leaving the
+   reader or backgrounding the app also stops it.
 
 ## Reading
 
@@ -62,7 +66,8 @@ full/gist style changes. The library keeps the most recently saved style per URL
 Glossary preparation has a 20-second deadline and falls back visibly to saved
 terms on failure. Translation requests and chapters also have deadlines; use
 Resume to continue from completed chunks. Disabling continuous translation
-changes future automatic starts; use **Cancel** to stop the active translation.
+cancels next-chapter prefetch and prevents future automatic starts; use **Cancel**
+to stop the active foreground translation.
 
 ## Library
 
@@ -97,6 +102,7 @@ deleted only when you delete the novel.
 ## Scope
 
 A reading aid, nothing more. ChapterFlow does not automate logins or CAPTCHAs
-and does not bulk-download or scrape sites — it translates the page you are on.
+and does not bulk-download or scrape sites — it translates the page you are on
+and, with Auto enabled, at most its immediate next chapter.
 Language coverage and translation quality depend on the selected model, and
 machine-generated translations will not be perfect.
