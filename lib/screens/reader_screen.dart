@@ -14,6 +14,7 @@ import '../services/storage_service.dart';
 import '../services/translation_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader_nav_bar.dart';
+import '../widgets/narration_bar.dart';
 import '../widgets/reader_title_header.dart';
 
 enum ReaderViewMode { english, bilingual, source }
@@ -951,21 +952,35 @@ class _ReaderScreenState extends State<ReaderScreen>
           ),
         ],
       ),
-      bottomNavigationBar: ReaderNavBar(
-        hasPrev: _prevUrl != null,
-        hasNext: _nextUrl != null,
-        hasToc: _tocUrl != null,
-        autoTranslateEnabled: _continuousEnabled,
-        autoTranslateBusy: !_preferencesLoaded,
-        onAutoTranslateChanged: _setContinuousEnabled,
-        busy: _busy || _translating || !_preferencesLoaded,
-        onPrev: () {
-          if (_prevUrl != null) _navigate(_prevUrl!);
-        },
-        onNext: () {
-          if (_nextUrl != null) _navigate(_nextUrl!);
-        },
-        onToc: _openToc,
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_translationComplete && !_translating && !_busy &&
+              _translatedText.trim().isNotEmpty)
+            NarrationBar(
+              key: ValueKey('$_url:$_translationMode'),
+              chapterId: _url,
+              title: _displayChapterTitle,
+              book: _displayBookTitle,
+              text: _translatedText,
+            ),
+          ReaderNavBar(
+            hasPrev: _prevUrl != null,
+            hasNext: _nextUrl != null,
+            hasToc: _tocUrl != null,
+            autoTranslateEnabled: _continuousEnabled,
+            autoTranslateBusy: !_preferencesLoaded,
+            onAutoTranslateChanged: _setContinuousEnabled,
+            busy: _busy || _translating || !_preferencesLoaded,
+            onPrev: () {
+              if (_prevUrl != null) _navigate(_prevUrl!);
+            },
+            onNext: () {
+              if (_nextUrl != null) _navigate(_nextUrl!);
+            },
+            onToc: _openToc,
+          ),
+        ],
       ),
     );
   }
