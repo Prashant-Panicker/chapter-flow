@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../main.dart' show browserNavigationUrl, rootTabIndex;
 import '../models/chapter.dart';
 import '../services/storage_service.dart';
+import '../services/narration_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader_nav_bar.dart';
 import '../widgets/narration_bar.dart';
@@ -25,6 +26,7 @@ class OfflineReaderScreen extends StatefulWidget {
 class _OfflineReaderScreenState extends State<OfflineReaderScreen>
     with WidgetsBindingObserver {
   final ScrollController _scrollController = ScrollController();
+  late Chapter _chapter;
   _OfflineViewMode _mode = _OfflineViewMode.english;
   double _fontSize = StorageService.defaultFontSize;
   bool _continuousEnabled = false;
@@ -33,6 +35,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
   @override
   void initState() {
     super.initState();
+    _chapter = widget.chapter;
     WidgetsBinding.instance.addObserver(this);
     _loadPrefs();
   }
@@ -65,13 +68,12 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
   /// Drops you back where you stopped reading. Runs after a frame so the
   /// scroll extent reflects the laid-out text.
   void _restoreProgress() {
-    final fraction = widget.chapter.scrollPosition;
-    if (_restoredPosition || fraction <= 0) return;
+    final fraction = _chapter.scrollPosition;
+    if (_restoredPosition) return;
     _restoredPosition = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) return;
       final max = _scrollController.position.maxScrollExtent;
-      if (max <= 0) return;
       _scrollController.jumpTo((fraction * max).clamp(0, max));
     });
   }
@@ -82,7 +84,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
     if (max <= 0) return;
     unawaited(
       StorageService.instance.saveReadingProgress(
-        widget.chapter.url,
+        _chapter.url,
         (_scrollController.offset / max).clamp(0.0, 1.0),
       ),
     );
@@ -109,6 +111,8 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
   Future<void> _follow(String? url, {required String label}) async {
     if (url == null || url.isEmpty) return;
     _persistProgress();
+    await NarrationController.instance.stopSession();
+    if (!mounted) return;
 
     final saved = StorageService.instance.getChapter(url);
     if (saved != null && saved.translatedText.isNotEmpty) {
@@ -124,7 +128,34 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
         url, '$label is not saved offline — opening in Browser.');
   }
 
+  Future<NarrationChapter?> _nextNarrationChapter(bool Function() isCurrent) async {
+    final source = _chapter.url;
+    final target = _chapter.nextUrl;
+    if (!mounted || !isCurrent() || target == null || target == source) return null;
+    final next = StorageService.instance.getChapter(target);
+    if (next == null || !next.isFullyTranslated ||
+        next.translationMode != _chapter.translationMode) return null;
+    return NarrationChapter(
+      id: next.url,
+      resumeId: '${next.url}:${next.translationMode}:${narrationFingerprint(next.rawText)}',
+      title: next.displayChapterTitle,
+      book: next.displayBookTitle,
+      text: next.translatedText,
+      onSelected: () {
+        if (!mounted || _chapter.url != source) return;
+        _persistProgress();
+        setState(() {
+          _chapter = next;
+          _restoredPosition = false;
+        });
+        _restoreProgress();
+        unawaited(StorageService.instance.touchLastRead(next.url));
+      },
+    );
+  }
+
   Future<void> _openInBrowser(String url, String message) async {
+    await NarrationController.instance.stopSession();
     await StorageService.instance.setLastUrl(url);
     if (!mounted) return;
     browserNavigationUrl.value = url;
@@ -141,7 +172,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
   }
 
   String get _text {
-    final c = widget.chapter;
+    final c = _chapter;
     switch (_mode) {
       case _OfflineViewMode.english:
         return c.translatedText.isEmpty
@@ -164,8 +195,8 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
       appBar: AppBar(
         toolbarHeight: 64,
         title: ReaderTitleHeader(
-          chapterTitle: widget.chapter.displayChapterTitle,
-          bookTitle: widget.chapter.displayBookTitle,
+          chapterTitle: _chapter.displayChapterTitle,
+          bookTitle: _chapter.displayBookTitle,
         ),
         actions: [
           IconButton(
@@ -201,7 +232,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
       ),
       body: Column(
         children: [
-          if (!widget.chapter.isFullyTranslated)
+          if (!_chapter.isFullyTranslated)
             Padding(
               padding: const EdgeInsets.all(12),
               child: Column(
@@ -210,7 +241,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
                       'Partial translation saved. The chapter is not complete.'),
                   TextButton.icon(
                     onPressed: () => _openInBrowser(
-                      widget.chapter.url,
+                      _chapter.url,
                       'Open Reader in Browser to resume this translation.',
                     ),
                     icon: const Icon(Icons.play_arrow),
@@ -246,24 +277,25 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
       bottomNavigationBar: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (widget.chapter.isFullyTranslated)
+          if (_chapter.isFullyTranslated)
             NarrationBar(
-              key: ValueKey(widget.chapter.url),
-              chapterId: widget.chapter.url,
-              resumeId: '${widget.chapter.url}:${widget.chapter.translationMode}:'
-                  '${narrationFingerprint(widget.chapter.rawText)}',
-              title: widget.chapter.displayChapterTitle,
-              book: widget.chapter.displayBookTitle,
-              text: widget.chapter.translatedText,
+              key: const ValueKey('offline-reader-narration'),
+              chapterId: _chapter.url,
+              resumeId: '${_chapter.url}:${_chapter.translationMode}:'
+                  '${narrationFingerprint(_chapter.rawText)}',
+              title: _chapter.displayChapterTitle,
+              book: _chapter.displayBookTitle,
+              text: _chapter.translatedText,
+              nextChapter: _nextNarrationChapter,
             ),
           ReaderNavBar(
-            hasPrev: (widget.chapter.prevUrl ?? '').isNotEmpty,
-            hasNext: (widget.chapter.nextUrl ?? '').isNotEmpty,
-            hasToc: (widget.chapter.tocUrl ?? '').isNotEmpty,
+            hasPrev: (_chapter.prevUrl ?? '').isNotEmpty,
+            hasNext: (_chapter.nextUrl ?? '').isNotEmpty,
+            hasToc: (_chapter.tocUrl ?? '').isNotEmpty,
             onPrev: () =>
-                _follow(widget.chapter.prevUrl, label: 'Previous chapter'),
-            onNext: () => _follow(widget.chapter.nextUrl, label: 'Next chapter'),
-            onToc: () => _follow(widget.chapter.tocUrl, label: 'Contents'),
+                _follow(_chapter.prevUrl, label: 'Previous chapter'),
+            onNext: () => _follow(_chapter.nextUrl, label: 'Next chapter'),
+            onToc: () => _follow(_chapter.tocUrl, label: 'Contents'),
             autoTranslateEnabled: _continuousEnabled,
             autoTranslateBusy: false,
             onAutoTranslateChanged: _setContinuousEnabled,
