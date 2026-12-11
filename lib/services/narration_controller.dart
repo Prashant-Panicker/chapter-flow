@@ -261,7 +261,9 @@ class NarrationController extends ChangeNotifier {
     required bool translationActive,
   }) {
     if (!owns(owner) ||
-        (phase != NarrationPhase.preparing && phase != NarrationPhase.ready)) return;
+        (phase != NarrationPhase.preparing && phase != NarrationPhase.ready)) {
+      return;
+    }
     if (!_feed.update(text)) {
       // A restarted translation no longer matches the spoken text. Stop rather
       // than playing a mixture of two different translations.
@@ -325,10 +327,14 @@ class NarrationController extends ChangeNotifier {
 
   void _kick() {
     if (!_initialized || _work != null ||
-        (phase != NarrationPhase.preparing && phase != NarrationPhase.ready)) return;
+        (phase != NarrationPhase.preparing && phase != NarrationPhase.ready)) {
+      return;
+    }
     if (completed >= total &&
         !(phase == NarrationPhase.preparing &&
-            (_inputComplete || (!_translationActive && _loaded)))) return;
+            (_inputComplete || (!_translationActive && _loaded)))) {
+      return;
+    }
     final generation = _generation;
     final work = _pump(generation);
     _work = work;
@@ -471,7 +477,9 @@ class NarrationController extends ChangeNotifier {
   void _finishIfDrained() {
     if (phase != NarrationPhase.ready || !allAudioReady ||
         _audio?.processingState != ProcessingState.completed ||
-        _audio?.currentIndex != completed - 1) return;
+        _audio?.currentIndex != completed - 1) {
+      return;
+    }
     if (_advancing) return;
     if (_wantsPlayback && autoNext && _nextChapter != null) {
       _advancing = true;
@@ -652,10 +660,14 @@ class NarrationController extends ChangeNotifier {
     final player = _audio;
     final index = player?.currentIndex;
     if (key == null || prefs == null || player == null || index == null ||
-        index < 0 || index >= completed || phase != NarrationPhase.ready) return;
+        index < 0 || index >= completed || phase != NarrationPhase.ready) {
+      return;
+    }
     final now = DateTime.now();
     if (!force && _lastSaved != null &&
-        now.difference(_lastSaved!) < const Duration(seconds: 5)) return;
+        now.difference(_lastSaved!) < const Duration(seconds: 5)) {
+      return;
+    }
     _lastSaved = now;
     final ms = player.position.inMilliseconds
         .clamp(0, _timeline.segmentDuration(index).inMilliseconds).toInt();

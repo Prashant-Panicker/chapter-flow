@@ -532,7 +532,9 @@ class _ReaderScreenState extends State<ReaderScreen>
     final target = _deferredBrowserUrl;
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     if (!mounted || target == null ||
-        (lifecycle != null && lifecycle != AppLifecycleState.resumed)) return;
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed)) {
+      return;
+    }
     _deferredBrowserUrl = null;
     final sync = () async {
       try {
@@ -551,7 +553,9 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<NarrationChapter?> _nextNarrationChapter(bool Function() isCurrent) async {
     final target = _nextUrl;
     if (!mounted || !isCurrent() || _busy || !_continuousEnabled || target == null ||
-        !NextChapterPrefetch.canPrefetch(_url, target)) return null;
+        !NextChapterPrefetch.canPrefetch(_url, target)) {
+      return null;
+    }
     final source = _url;
     _scheduleNextPrefetch();
     final job = _prefetchJob;
@@ -560,7 +564,9 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (!mounted || !isCurrent() || _busy || !_continuousEnabled ||
         _url != source || !identical(_prefetchJob, job) ||
         chapter == null || !chapter.isFullyTranslated ||
-        chapter.translationMode != _translationMode) return null;
+        chapter.translationMode != _translationMode) {
+      return null;
+    }
     return NarrationChapter(
       id: chapter.url,
       resumeId: '${chapter.url}:${chapter.translationMode}:${narrationFingerprint(chapter.rawText)}',

@@ -139,7 +139,9 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
     if (!mounted || !isCurrent() || target == null || target == source) return null;
     final next = StorageService.instance.getChapter(target);
     if (next == null || !next.isFullyTranslated ||
-        next.translationMode != _chapter.translationMode) return null;
+        next.translationMode != _chapter.translationMode) {
+      return null;
+    }
     return NarrationChapter(
       id: next.url,
       resumeId: '${next.url}:${next.translationMode}:${narrationFingerprint(next.rawText)}',
