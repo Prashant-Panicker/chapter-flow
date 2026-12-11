@@ -18,7 +18,6 @@ Future<void> main() async {
       config: const AudioServiceConfig(
         androidNotificationChannelId: 'com.example.chapterflow.narration',
         androidNotificationChannelName: 'ChapterFlow audiobook',
-        androidNotificationOngoing: true,
         androidStopForegroundOnPause: false,
       ),
     );
