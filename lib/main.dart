@@ -1,21 +1,26 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:just_audio_background/just_audio_background.dart';
+import 'package:audio_service/audio_service.dart';
 
 import 'screens/browser_screen.dart';
 import 'screens/library_screen.dart';
 import 'screens/settings_screen.dart';
 import 'services/storage_service.dart';
+import 'services/narration_controller.dart';
+import 'services/narration_media_handler.dart';
 import 'theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   try {
-    await JustAudioBackground.init(
-      androidNotificationChannelId: 'com.example.chapterflow.narration',
-      androidNotificationChannelName: 'ChapterFlow audiobook',
-      androidNotificationOngoing: true,
-      androidStopForegroundOnPause: false,
+    await AudioService.init(
+      builder: () => NarrationMediaHandler(NarrationController.instance),
+      config: const AudioServiceConfig(
+        androidNotificationChannelId: 'com.example.chapterflow.narration',
+        androidNotificationChannelName: 'ChapterFlow audiobook',
+        androidNotificationOngoing: true,
+        androidStopForegroundOnPause: false,
+      ),
     );
   } catch (error) {
     // Reading should still work if a device cannot initialize audio services.
