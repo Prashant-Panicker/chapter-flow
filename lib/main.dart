@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:just_audio_background/just_audio_background.dart';
 
 import 'screens/browser_screen.dart';
 import 'screens/library_screen.dart';
@@ -9,6 +10,17 @@ import 'theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  try {
+    await JustAudioBackground.init(
+      androidNotificationChannelId: 'com.example.chapterflow.narration',
+      androidNotificationChannelName: 'ChapterFlow audiobook',
+      androidNotificationOngoing: true,
+      androidStopForegroundOnPause: false,
+    );
+  } catch (error) {
+    // Reading should still work if a device cannot initialize audio services.
+    debugPrint('Audiobook background setup unavailable: $error');
+  }
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
