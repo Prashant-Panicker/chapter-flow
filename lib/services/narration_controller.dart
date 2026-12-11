@@ -298,7 +298,7 @@ class NarrationController extends ChangeNotifier {
         throw StateError('Choose an installed offline English voice in Narration settings.');
       }
       _voice = voice;
-      voiceLabel = voice.label;
+      voiceLabel = voices.displayName(voice);
       _positionKey = 'narration_progressive_${narrationFingerprint('$resumeId|${voices.keyFor(voice)}')}';
       _restore = restorePosition ? _SavedPosition.parse(prefs.getString(_positionKey!)) : null;
 

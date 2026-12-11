@@ -105,6 +105,7 @@ class _VoicePickerState extends State<_VoicePicker> {
   Widget build(BuildContext context) {
     final list = _list;
     final current = list?.choose(_selected);
+    final voices = list?.displayVoices ?? const <OfflineVoice>[];
     final theme = Theme.of(context);
     return SizedBox(
       height: MediaQuery.sizeOf(context).height * 0.70,
@@ -114,25 +115,20 @@ class _VoicePickerState extends State<_VoicePicker> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(children: [
-              const Icon(Icons.record_voice_over_outlined),
-              const SizedBox(width: 12),
-              Expanded(child: Text('Offline voices', style: theme.textTheme.titleLarge)),
+              Expanded(child: Text('Voice', style: theme.textTheme.titleLarge)),
               IconButton(
                 tooltip: 'Refresh installed voices',
                 onPressed: _loading || _previewing != null ? null : _load,
                 icon: const Icon(Icons.refresh),
               ),
             ]),
-            const Text('Only installed English voices are shown. No narration API charges.'),
-            if (list != null)
-              Text('Engine: ${list.engine}', style: theme.textTheme.bodySmall),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 child: Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
               ),
             if (!_loading && list != null && list.voices.isNotEmpty && current == null)
-              const Text('Your saved voice is unavailable. Please choose another voice.'),
+              const Text('Choose another voice.'),
             const SizedBox(height: 8),
             Expanded(
               child: _loading
@@ -143,20 +139,21 @@ class _VoicePickerState extends State<_VoicePicker> {
                           textAlign: TextAlign.center,
                         ))
                       : ListView.separated(
-                          itemCount: list.voices.length,
+                          itemCount: voices.length,
                           separatorBuilder: (context, index) => const Divider(height: 1),
                           itemBuilder: (context, index) {
-                            final voice = list.voices[index];
+                            final voice = voices[index];
+                            final name = list.displayName(voice);
                             final selected = current?.id == voice.id;
                             return ListTile(
                               contentPadding: EdgeInsets.zero,
                               leading: Icon(selected ? Icons.check_circle : Icons.radio_button_unchecked),
-                              title: Text(voice.label),
-                              subtitle: Text(voice.id, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              dense: true,
+                              title: Text(name),
                               selected: selected,
                               onTap: _saving || _previewing != null ? null : () => _choose(voice),
                               trailing: IconButton(
-                                tooltip: 'Preview ${voice.label}',
+                                tooltip: 'Preview $name',
                                 onPressed: _previewing != null || _saving ? null : () => _preview(voice),
                                 icon: _previewing == voice.id
                                     ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
@@ -171,7 +168,7 @@ class _VoicePickerState extends State<_VoicePicker> {
               child: OutlinedButton.icon(
                 onPressed: _previewing != null ? null : _settings,
                 icon: const Icon(Icons.settings_outlined),
-                label: const Text('Android speech settings'),
+                label: const Text('Download more voices'),
               ),
             ),
             SizedBox(

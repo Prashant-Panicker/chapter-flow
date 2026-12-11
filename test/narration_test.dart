@@ -7,6 +7,22 @@ import 'package:chapterflow/services/progressive_narration.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('voice names distinguish known Google variants without guessing others', () {
+    const male = OfflineVoice(id: 'en-in-x-end-local', locale: 'en-IN',
+        label: 'English (India)', isDefault: false);
+    const female = OfflineVoice(id: 'en-in-x-ena-local', locale: 'en-IN',
+        label: 'English (India)', isDefault: false);
+    const unknown = OfflineVoice(id: 'new-voice', locale: 'en-IN',
+        label: 'English (India)', isDefault: false);
+    const list = OfflineVoiceList('com.google.android.tts', [female, unknown, male]);
+    expect(list.displayVoices.first, male);
+    expect(list.displayName(male), 'English (India) · Male');
+    expect(list.displayName(female), 'English (India) · Female');
+    expect(list.displayName(unknown), 'English (India) · Voice');
+    expect(const OfflineVoiceList('other.engine', [male]).voiceType(male), isNull);
+    expect(list.choose(list.keyFor(female)), female);
+  });
+
   test('completed translation updates append once and match saved chapter segmentation', () {
     final live = NarrationFeed();
     expect(live.update(''), isTrue);
