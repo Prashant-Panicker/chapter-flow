@@ -69,6 +69,23 @@ Resume to continue from completed chunks. Disabling continuous translation
 cancels next-chapter prefetch and prevents future automatic starts; use **Cancel**
 to stop the active foreground translation.
 
+## Audiobook mode (Android)
+
+Tap Listen below a completed translation in either reader. ChapterFlow uses
+only installed English Android TTS voices that explicitly support offline
+synthesis. Choose and preview a voice under Settings → Audiobook; if none is
+installed, use Android speech settings to download an English voice.
+
+Speech is synthesized in bounded segments and combined into a temporary local
+chapter audio file. Preparation shows progress and can be cancelled. Playback
+starts after the audio is ready; no new AI API request is made. The player
+supports seeking, play/pause, 5/10/15-second jumps, 0.5–3× speed, a sleep timer,
+and a saved listening position for each translation and voice. It can keep
+playing with the screen locked, with Android media controls. Collapse the
+player to continue reading, or close it to stop and delete temporary audio.
+Leaving or navigating away from a chapter stops its narration. Audio is
+regenerated on demand and is not permanently added to the chapter library.
+
 ## Library
 
 The library holds one card per novel, showing the last chapter you actually
