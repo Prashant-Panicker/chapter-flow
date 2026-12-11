@@ -71,7 +71,7 @@ class OfflineSpeechBridge(private val activity: Activity) {
         (tts.voices ?: emptySet()).filter {
             it.locale.language == "en" &&
                 !it.isNetworkConnectionRequired &&
-                !it.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+                it.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true
         }.sortedWith(compareByDescending<Voice> { it.quality }.thenBy { it.name })
 
     private fun finish(id: String, error: String?) {
@@ -115,6 +115,12 @@ class OfflineSpeechBridge(private val activity: Activity) {
                 result.notImplemented()
                 return
             }
+        }
+        // Refresh the system-selected engine after a user installs or changes voices.
+        if (call.method == "voices" && ready && pending == null) {
+            engine?.shutdown()
+            engine = null
+            ready = false
         }
         ensureEngine { tts ->
             if (tts == null) {
