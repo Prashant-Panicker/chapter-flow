@@ -13,12 +13,19 @@ class NarrationBar extends StatefulWidget {
     required this.title,
     required this.book,
     required this.text,
+    this.resumeId,
+    this.inputComplete = true,
+    this.translationActive = false,
   });
 
   final String chapterId;
   final String title;
   final String book;
+  /// Only committed translation text, never the provider's transient stream.
   final String text;
+  final String? resumeId;
+  final bool inputComplete;
+  final bool translationActive;
 
   @override
   State<NarrationBar> createState() => _NarrationBarState();
@@ -33,9 +40,22 @@ class _NarrationBarState extends State<NarrationBar> {
   @override
   void didUpdateWidget(covariant NarrationBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.chapterId != widget.chapterId || oldWidget.text != widget.text) {
+    if (oldWidget.chapterId != widget.chapterId || oldWidget.resumeId != widget.resumeId) {
       _seeking = null;
       unawaited(Future<void>.microtask(() => _player.close(_owner)));
+    } else if (oldWidget.text != widget.text ||
+        oldWidget.inputComplete != widget.inputComplete ||
+        oldWidget.translationActive != widget.translationActive) {
+      // Do not notify ListenableBuilder while the parent is still building.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _player.update(
+          _owner,
+          widget.text,
+          inputComplete: widget.inputComplete,
+          translationActive: widget.translationActive,
+        );
+      });
     }
   }
 
@@ -50,9 +70,12 @@ class _NarrationBarState extends State<NarrationBar> {
     await _player.start(
       owner: _owner,
       chapterId: widget.chapterId,
+      resumeId: widget.resumeId ?? widget.chapterId,
       title: widget.title,
       book: widget.book,
       text: widget.text,
+      inputComplete: widget.inputComplete,
+      translationActive: widget.translationActive,
     );
   }
 
@@ -88,7 +111,9 @@ class _NarrationBarState extends State<NarrationBar> {
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 TextButton.icon(
-                  onPressed: _player.phase == NarrationPhase.idle ? _start : null,
+                  onPressed: _player.phase == NarrationPhase.idle &&
+                          (widget.text.trim().isNotEmpty || widget.translationActive)
+                      ? _start : null,
                   icon: const Icon(Icons.headphones_outlined, size: 20),
                   label: const Text('Listen'),
                 ),
@@ -115,9 +140,7 @@ class _NarrationBarState extends State<NarrationBar> {
                   Expanded(
                     child: Text(
                       phase == NarrationPhase.preparing
-                          ? (_player.total == 0
-                              ? 'Checking offline voice…'
-                              : 'Preparing audio ${_player.completed}/${_player.total}')
+                          ? _player.progressLabel
                           : phase == NarrationPhase.stopping
                               ? 'Closing audiobook…'
                               : phase == NarrationPhase.failed
@@ -128,7 +151,8 @@ class _NarrationBarState extends State<NarrationBar> {
                       style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
                     ),
                   ),
-                  if (phase == NarrationPhase.ready && !_expanded) _playPause(),
+                  if ((phase == NarrationPhase.ready && !_expanded) ||
+                      phase == NarrationPhase.preparing) _playPause(),
                   if (phase == NarrationPhase.ready)
                     IconButton(
                       tooltip: _expanded ? 'Collapse audiobook player' : 'Expand audiobook player',
@@ -145,7 +169,8 @@ class _NarrationBarState extends State<NarrationBar> {
                   Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: LinearProgressIndicator(
-                      value: _player.total == 0 ? null : _player.completed / _player.total,
+                      value: _player.total == 0 || !widget.inputComplete
+                          ? null : _player.completed / _player.total,
                     ),
                   ),
                 if (phase == NarrationPhase.failed) ...[
@@ -155,6 +180,12 @@ class _NarrationBarState extends State<NarrationBar> {
                     TextButton(onPressed: _start, child: const Text('Retry')),
                   ]),
                 ],
+                if (phase == NarrationPhase.ready && !_player.allAudioReady)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(_player.progressLabel,
+                        style: Theme.of(context).textTheme.bodySmall),
+                  ),
                 if (phase == NarrationPhase.ready && _expanded) ...[
                   Row(children: [
                     Text(_clock(Duration(milliseconds: (_seeking ?? _player.position.inMilliseconds).round())), style: const TextStyle(fontSize: 11)),
@@ -169,7 +200,8 @@ class _NarrationBarState extends State<NarrationBar> {
                         },
                       ),
                     ),
-                    Text(_clock(_player.duration), style: const TextStyle(fontSize: 11)),
+                    Text('${_clock(_player.duration)}${_player.allAudioReady ? '' : '+'}',
+                        style: const TextStyle(fontSize: 11)),
                   ]),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
