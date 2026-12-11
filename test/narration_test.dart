@@ -3,9 +3,59 @@ import 'dart:typed_data';
 
 import 'package:chapterflow/services/narration_wave_writer.dart';
 import 'package:chapterflow/services/offline_speech.dart';
+import 'package:chapterflow/services/progressive_narration.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('completed translation updates append once and match saved chapter segmentation', () {
+    final live = NarrationFeed();
+    expect(live.update(''), isTrue);
+    expect(live.segments, isEmpty);
+    expect(live.update('First paragraph.\n\nSecond paragraph.'), isTrue);
+    expect(live.segments, ['First paragraph.', 'Second paragraph.']);
+    expect(live.update('First paragraph.\n\nSecond paragraph.'), isTrue);
+    expect(live.segments.length, 2);
+    const finalText = 'First paragraph.\n\nSecond paragraph.\n\nThird paragraph.';
+    expect(live.update(finalText), isTrue);
+    expect(live.segments, ['First paragraph.', 'Second paragraph.', 'Third paragraph.']);
+    final cached = NarrationFeed()..update(finalText);
+    expect(live.segments, cached.segments);
+    expect(live.fingerprintThrough(1), cached.fingerprintThrough(1));
+    expect(live.update('Rewritten translation.'), isFalse);
+    expect(live.segments.length, 3);
+  });
+
+  test('chapter timeline seeks and rewinds across segment boundaries', () {
+    final timeline = NarrationTimeline();
+    timeline.append(const Duration(seconds: 8));
+    timeline.append(const Duration(seconds: 13));
+    expect(timeline.duration, const Duration(seconds: 21));
+    expect(timeline.position(1, const Duration(seconds: 3)), const Duration(seconds: 11));
+    final rewind = timeline.locate(const Duration(seconds: 11) - const Duration(seconds: 5));
+    expect(rewind.index, 0);
+    expect(rewind.offset, const Duration(seconds: 6));
+    final boundary = timeline.locate(const Duration(seconds: 8));
+    expect(boundary.index, 1);
+    expect(boundary.offset, Duration.zero);
+    timeline.append(const Duration(seconds: 9));
+    expect(timeline.duration, const Duration(seconds: 30));
+    final end = timeline.locate(const Duration(seconds: 90));
+    expect(end.index, 2);
+    expect(end.offset, const Duration(seconds: 9));
+    expect(timeline.locate(const Duration(seconds: -5)).offset, Duration.zero);
+  });
+
+  test('progressive playback reads real segment duration from WAV metadata', () async {
+    final dir = await Directory.systemTemp.createTemp('chapterflow-duration-test');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/segment.wav');
+    await file.writeAsBytes(_wav(List.filled(32000, 0), sampleRate: 16000));
+    expect(await readNarrationDuration(file), const Duration(seconds: 1));
+    await file.writeAsBytes([1, 2, 3]);
+    await expectLater(readNarrationDuration(file), throwsFormatException);
+  });
+
+
   test('speech chunks are bounded and preserve sentence text and Unicode', () {
     final source = List.filled(30, 'A sentence with a 🐉 dragon. Another sentence.').join(' ');
     final chunks = splitNarration(source, limit: 65);
