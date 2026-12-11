@@ -30,6 +30,57 @@ class OfflineVoiceList {
 
   String keyFor(OfflineVoice voice) => '$engine::${voice.id}';
 
+  // Android Voice has no gender field. These exact Google voice IDs have
+  // documented historical voice types; unknown IDs are never guessed.
+  // https://crosstales.com/media/data/assets/rtvoice/RTVoice-doc.pdf (p. 43)
+  String? voiceType(OfflineVoice voice) {
+    if (engine != 'com.google.android.tts') return null;
+    const male = {
+      'en-in-x-end-local', 'en-in-x-ene-local',
+      'en-us-x-iol-local', 'en-us-x-iom-local', 'en-us-x-tpd-local',
+      'en-gb-x-gbb-local', 'en-gb-x-gbd-local', 'en-gb-x-rjs-local',
+      'en-au-x-aud-local',
+    };
+    const female = {
+      'en-in-x-ena-local', 'en-in-x-enc-local', 'en-in-x-ahp-local',
+      'en-in-x-cxx-local', 'en-us-x-iob-local', 'en-us-x-iog-local',
+      'en-us-x-sfg-local', 'en-us-x-tpc-local', 'en-us-x-tpf-local',
+      'en-gb-x-fis-local', 'en-gb-x-gba-local', 'en-gb-x-gbc-local',
+      'en-gb-x-gbg-local', 'en-ng-x-tfn-local',
+    };
+    final id = voice.id.toLowerCase();
+    if (male.contains(id)) return 'Male';
+    if (female.contains(id)) return 'Female';
+    return null;
+  }
+
+  List<OfflineVoice> get displayVoices {
+    final result = List<OfflineVoice>.of(voices);
+    int rank(OfflineVoice v) => switch (voiceType(v)) {
+      'Male' => 0,
+      'Female' => 1,
+      _ => 2,
+    };
+    result.sort((a, b) {
+      final group = a.locale.compareTo(b.locale);
+      if (group != 0) return group;
+      final type = rank(a).compareTo(rank(b));
+      return type != 0 ? type : a.id.compareTo(b.id);
+    });
+    return result;
+  }
+
+  String displayName(OfflineVoice voice) {
+    final type = voiceType(voice);
+    final group = displayVoices.where((v) =>
+        v.locale == voice.locale && voiceType(v) == type &&
+        (v.id.endsWith('-language') == voice.id.endsWith('-language'))).toList();
+    if (voice.id.endsWith('-language')) return '${voice.label} · Default';
+    final number = group.indexWhere((v) => v.id == voice.id) + 1;
+    final kind = type ?? 'Voice';
+    return '${voice.label} · $kind${group.length > 1 ? ' $number' : ''}';
+  }
+
   OfflineVoice? choose(String? saved) {
     if (saved != null) {
       for (final voice in voices) {
