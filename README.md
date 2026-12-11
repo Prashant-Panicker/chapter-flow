@@ -71,18 +71,21 @@ to stop the active foreground translation.
 
 ## Audiobook mode (Android)
 
-Tap Listen below a completed translation in either reader. ChapterFlow uses
+Tap Listen while a live chapter is translating or below a saved translation. ChapterFlow uses
 only installed English Android TTS voices that explicitly support offline
 synthesis. Choose and preview a voice under Settings → Audiobook; if none is
 installed, use Android speech settings to download an English voice.
 
-Speech is synthesized in bounded segments and combined into a temporary local
-chapter audio file. Preparation shows progress and can be cancelled. Playback
-starts after the audio is ready; no new AI API request is made. The player
-supports seeking, play/pause, 5/10/15-second jumps, 0.5–3× speed, a sleep timer,
-and a saved listening position for each translation and voice. It can keep
-playing with the screen locked, with Android media controls. Collapse the
-player to continue reading, or close it to stop and delete temporary audio.
+Completed translation checkpoints feed an ordered queue of temporary local
+WAV segments. Playback starts as soon as the first segment is ready, while the
+remaining translation and synthesis continue. The player waits at the end of
+the generated queue and resumes when more audio arrives unless paused. No new
+AI API request is made. Seek and 5/10/15-second jumps work across the available
+chapter audio; the duration grows until the chapter is complete. Play/pause,
+0.5–3× speed, a sleep timer, and a saved listening position are supported.
+Generated audio can play with the screen locked; the live reader still pauses
+unfinished translation when backgrounded and resumes it on return. Collapse
+the player to continue reading, or close it to stop and delete temporary audio.
 Leaving or navigating away from a chapter stops its narration. Audio is
 regenerated on demand and is not permanently added to the chapter library.
 
