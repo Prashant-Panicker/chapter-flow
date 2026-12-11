@@ -99,6 +99,8 @@ class _ReaderScreenState extends State<ReaderScreen>
   String? _prefetchStatus;
   final _background = BackgroundProcessing.instance;
   StreamSubscription<void>? _backgroundInterruptions;
+  String? _deferredBrowserUrl;
+  Future<void>? _browserSync;
 
   String get _narrationId => '$_url:$_translationMode:${narrationFingerprint(_rawText)}';
 
@@ -163,6 +165,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _resumeAfterBackground();
+      unawaited(_syncBrowserOnReturn());
       _scheduleNextPrefetch();
       return;
     }
@@ -480,7 +483,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         _busy ||
         target == null ||
         (lifecycle != null && lifecycle != AppLifecycleState.resumed &&
-            !_background.isProtected) ||
+            !_background.isProtected && !NarrationController.instance.isPlaying) ||
         !NextChapterPrefetch.canPrefetch(_url, target)) {
       return;
     }
@@ -510,7 +513,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     try {
       final lifecycle = WidgetsBinding.instance.lifecycleState;
       if (job.isCancelled || (lifecycle == AppLifecycleState.paused &&
-          !_background.isProtected)) {
+          !_background.isProtected && !NarrationController.instance.isPlaying)) {
         job.cancel();
         return null;
       }
@@ -520,17 +523,63 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
+  Future<void> _syncBrowserOnReturn() async {
+    final pending = _browserSync;
+    if (pending != null) await pending;
+    final target = _deferredBrowserUrl;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (!mounted || target == null ||
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed)) return;
+    _deferredBrowserUrl = null;
+    final sync = () async {
+      try {
+        await widget.webViewController.loadUrl(
+          urlRequest: URLRequest(url: WebUri(target)),
+        );
+      } catch (_) {
+        // The saved translation is still usable.
+      }
+    }();
+    _browserSync = sync;
+    await sync;
+    if (identical(_browserSync, sync)) _browserSync = null;
+  }
+
+  Future<NarrationChapter?> _nextNarrationChapter(bool Function() isCurrent) async {
+    final target = _nextUrl;
+    if (!mounted || !isCurrent() || _busy || !_continuousEnabled || target == null ||
+        !NextChapterPrefetch.canPrefetch(_url, target)) return null;
+    final source = _url;
+    _scheduleNextPrefetch();
+    final job = _prefetchJob;
+    final chapter = job?.targetUrl == target
+        ? await _prefetchFuture : null;
+    if (!mounted || !isCurrent() || _busy || !_continuousEnabled ||
+        _url != source || !identical(_prefetchJob, job) ||
+        chapter == null || !chapter.isFullyTranslated ||
+        chapter.translationMode != _translationMode) return null;
+    return NarrationChapter(
+      id: chapter.url,
+      resumeId: '${chapter.url}:${chapter.translationMode}:${narrationFingerprint(chapter.rawText)}',
+      title: chapter.displayChapterTitle,
+      book: chapter.displayBookTitle,
+      text: chapter.translatedText,
+      onSelected: () {
+        if (!mounted || _url != source) return;
+        _persistProgress();
+        _titleResolutionId++;
+        _titleTranslator?.cancel();
+        _cancelNextPrefetch();
+        unawaited(_openPrefetchedChapter(chapter));
+      },
+    );
+  }
+
   Future<void> _openPrefetchedChapter(Chapter chapter) async {
-    // Start browser synchronization without waiting for the page to load:
-    // the extracted chapter and complete translation are already available.
-    try {
-      await widget.webViewController.loadUrl(
-        urlRequest: URLRequest(url: WebUri(chapter.url)),
-      );
-    } catch (_) {
-      // The saved chapter remains readable even if browser sync fails.
-    }
     if (!mounted) return;
+    // Adopt saved content immediately. Never navigate the visible WebView
+    // while locked; synchronize it when the reader returns to the foreground.
+    _deferredBrowserUrl = chapter.url;
     final bookChanged = _sourceBookTitle != chapter.bookTitle;
     setState(() {
       _url = chapter.url;
@@ -554,6 +603,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       _busy = false;
     });
     _restoreProgress(chapter.scrollPosition);
+    unawaited(_syncBrowserOnReturn());
     try {
       await StorageService.instance.touchLastRead(chapter.url);
     } catch (_) {
@@ -678,6 +728,10 @@ class _ReaderScreenState extends State<ReaderScreen>
     _titleResolutionId++;
     _titleTranslator?.cancel();
     setState(() => _busy = true);
+    await NarrationController.instance.stopSession();
+    if (!mounted) return;
+    await _syncBrowserOnReturn();
+    if (!mounted) return;
     try {
       final pending = _prefetchJob;
       if (pending != null && pending.targetUrl == targetUrl) {
@@ -820,6 +874,11 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
     _cancelNextPrefetch();
+    await NarrationController.instance.stopSession();
+    if (!mounted) return;
+    _deferredBrowserUrl = null;
+    await _browserSync;
+    if (!mounted) return;
     try {
       await widget.webViewController.loadUrl(
         urlRequest: URLRequest(url: WebUri(_tocUrl!)),
@@ -1019,7 +1078,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         children: [
           if (_preferencesLoaded && !_busy)
             NarrationBar(
-              key: ValueKey('$_url:$_translationMode'),
+              key: const ValueKey('live-reader-narration'),
               chapterId: _url,
               resumeId: _narrationId,
               title: _displayChapterTitle,
@@ -1029,6 +1088,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                   : _completedParts.join('\n\n'),
               inputComplete: _translationComplete,
               translationActive: _translating,
+              nextChapter: _nextNarrationChapter,
             ),
           ReaderNavBar(
             hasPrev: _prevUrl != null,
