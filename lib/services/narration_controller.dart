@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:path_provider/path_provider.dart';
@@ -182,7 +183,10 @@ class NarrationController extends ChangeNotifier {
       _lastSaved = null;
       phase = NarrationPhase.ready;
       notifyListeners();
-      _play();
+      // A media foreground service cannot always be started from the background.
+      // If the user locked the phone while preparing audio, leave it ready.
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if (lifecycle == null || lifecycle == AppLifecycleState.resumed) _play();
     } on _NarrationCancelled {
       // close() handles cleanup after this task finishes.
     } catch (failure) {
@@ -304,7 +308,7 @@ class NarrationController extends ChangeNotifier {
   }
 
   Future<void> _close() async {
-    _savePosition(force: true);
+    if (phase == NarrationPhase.ready) _savePosition(force: true);
     ++_generation;
     phase = NarrationPhase.stopping;
     _sleepTimer?.cancel();
