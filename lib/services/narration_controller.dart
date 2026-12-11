@@ -5,10 +5,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:just_audio/just_audio.dart';
-import 'package:just_audio_background/just_audio_background.dart';
+import 'package:audio_service/audio_service.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'background_processing.dart';
 import 'offline_speech.dart';
 import 'progressive_narration.dart';
 
@@ -35,9 +36,17 @@ class _SavedPosition {
 /// One player and one ordered synthesis worker. Only completed translations
 /// are accepted; independently finalized WAV files are appended to a playlist.
 class NarrationController extends ChangeNotifier {
-  NarrationController._();
+  NarrationController._() {
+    _background.interruptions.listen((_) {
+      final owner = _owner;
+      if (owner != null) unawaited(close(owner));
+    });
+  }
   static final instance = NarrationController._();
 
+  final _background = BackgroundProcessing.instance;
+  Object? _processingLease;
+  String _resumeId = '';
   AudioPlayer? _audio;
   Object? _owner;
   Future<void>? _setup;
@@ -73,6 +82,37 @@ class NarrationController extends ChangeNotifier {
   String voiceLabel = '';
 
   bool owns(Object owner) => identical(_owner, owner);
+  String get chapterId => _chapterId;
+  String get title => _title;
+  String get book => _book;
+  bool get hasSession => _owner != null && phase != NarrationPhase.idle;
+
+  void updateChapter({required String resumeId, required String text,
+    required bool inputComplete, required bool translationActive}) {
+    final owner = _owner;
+    if (owner == null || _resumeId != resumeId) return;
+    update(owner, text, inputComplete: inputComplete,
+        translationActive: translationActive);
+  }
+
+  Future<void> stopSession() async {
+    final owner = _owner;
+    if (owner != null) await close(owner);
+  }
+
+  Future<void> playSession() async {
+    if (!isPlaying) await toggle();
+  }
+
+  Future<void> pauseSession() async {
+    if (isPlaying) await toggle();
+  }
+
+  Future<void> _releaseProcessing() async {
+    final lease = _processingLease;
+    _processingLease = null;
+    if (lease != null) await _background.release(lease);
+  }
   bool get isPlaying => _wantsPlayback &&
       (phase == NarrationPhase.ready || phase == NarrationPhase.preparing);
   bool get allAudioReady => _inputComplete && completed == total;
@@ -125,6 +165,7 @@ class NarrationController extends ChangeNotifier {
         _wantsPlayback = false;
         error = 'Audio playback failed. Close and try again.';
         phase = NarrationPhase.failed;
+        unawaited(_releaseProcessing());
         notifyListeners();
       }
     });
@@ -159,6 +200,7 @@ class NarrationController extends ChangeNotifier {
     _owner = owner;
     final generation = ++_generation;
     _chapterId = chapterId;
+    _resumeId = resumeId;
     _title = title;
     _book = book;
     _feed = NarrationFeed()..update(text);
@@ -198,10 +240,15 @@ class NarrationController extends ChangeNotifier {
     notifyListeners();
     _kick();
     _finishIfDrained();
+    if (allAudioReady) unawaited(_releaseProcessing());
   }
 
   Future<void> _prepare(int generation, String resumeId) async {
     try {
+      final lease = Object();
+      _processingLease = lease;
+      await _background.acquire(lease);
+      _check(generation);
       final prefs = await SharedPreferences.getInstance();
       _check(generation);
       _prefs = prefs;
@@ -258,6 +305,7 @@ class NarrationController extends ChangeNotifier {
           (phase == NarrationPhase.preparing || phase == NarrationPhase.ready)) {
         if (completed < total) _kick();
         _finishIfDrained();
+        if (allAudioReady) unawaited(_releaseProcessing());
       }
     }));
   }
@@ -352,7 +400,8 @@ class NarrationController extends ChangeNotifier {
     phase = NarrationPhase.ready;
     notifyListeners();
     final lifecycle = WidgetsBinding.instance.lifecycleState;
-    if (_wantsPlayback && (lifecycle == null || lifecycle == AppLifecycleState.resumed)) {
+    if (_wantsPlayback && (_background.isProtected || lifecycle == null ||
+        lifecycle == AppLifecycleState.resumed)) {
       _play();
     } else {
       _wantsPlayback = false;
@@ -373,7 +422,8 @@ class NarrationController extends ChangeNotifier {
             ? failure.message.toString()
             : 'Could not prepare offline audio. Check your voice and try again.';
     phase = NarrationPhase.failed;
-    notifyListeners();
+    await _releaseProcessing();
+    if (_generation == generation) notifyListeners();
   }
 
   void _play() {
@@ -530,6 +580,7 @@ class NarrationController extends ChangeNotifier {
     try { await _work; } catch (_) {}
     try { await _audioOps; } catch (_) {}
     try { await _audio?.stop(); } catch (_) {}
+    await _releaseProcessing();
     final directory = _directory;
     _directory = null;
     if (directory != null) {
