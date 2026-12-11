@@ -246,7 +246,9 @@ class NarrationController extends ChangeNotifier {
   void _kick() {
     if (!_initialized || _work != null ||
         (phase != NarrationPhase.preparing && phase != NarrationPhase.ready)) return;
-    if (completed >= total && (_loaded || !_inputComplete)) return;
+    if (completed >= total &&
+        !(phase == NarrationPhase.preparing &&
+            (_inputComplete || (!_translationActive && _loaded)))) return;
     final generation = _generation;
     final work = _pump(generation);
     _work = work;
