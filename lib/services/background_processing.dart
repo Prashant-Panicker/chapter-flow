@@ -42,9 +42,11 @@ class BackgroundProcessing {
     return task;
   }
 
-  Future<void> acquire(Object lease) => _serialize(() async {
+  Future<void> acquire(Object lease) {
+    if (!_supportsForegroundService()) return Future.value();
+    return _serialize(() async {
         _leases.add(lease);
-        if (_protected || !_supportsForegroundService()) return;
+        if (_protected) return;
         try {
           _protected = await _channel.invokeMethod<bool>('start')
               .timeout(const Duration(seconds: 8)) == true;
@@ -53,8 +55,11 @@ class BackgroundProcessing {
           try { await _channel.invokeMethod<void>('stop'); } catch (_) {}
         }
       });
+  }
 
-  Future<void> release(Object lease) => _serialize(() async {
+  Future<void> release(Object lease) {
+    if (!_supportsForegroundService()) return Future.value();
+    return _serialize(() async {
         _leases.remove(lease);
         if (_leases.isNotEmpty || !_protected) return;
         _protected = false;
@@ -64,4 +69,5 @@ class BackgroundProcessing {
           // Android will release the service when the process exits.
         }
       });
+  }
 }
