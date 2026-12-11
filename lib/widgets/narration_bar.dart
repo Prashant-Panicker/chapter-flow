@@ -16,6 +16,7 @@ class NarrationBar extends StatefulWidget {
     this.resumeId,
     this.inputComplete = true,
     this.translationActive = false,
+    this.nextChapter,
   });
 
   final String chapterId;
@@ -26,6 +27,7 @@ class NarrationBar extends StatefulWidget {
   final String? resumeId;
   final bool inputComplete;
   final bool translationActive;
+  final NarrationNextChapter? nextChapter;
 
   @override
   State<NarrationBar> createState() => _NarrationBarState();
@@ -42,7 +44,9 @@ class _NarrationBarState extends State<NarrationBar> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.chapterId != widget.chapterId || oldWidget.resumeId != widget.resumeId) {
       _seeking = null;
-      unawaited(Future<void>.microtask(() => _player.close(_owner)));
+      if (!_player.ownsChapter(_owner, widget.resumeId ?? widget.chapterId)) {
+        unawaited(Future<void>.microtask(() => _player.close(_owner)));
+      }
     } else if (oldWidget.text != widget.text ||
         oldWidget.inputComplete != widget.inputComplete ||
         oldWidget.translationActive != widget.translationActive) {
@@ -76,6 +80,7 @@ class _NarrationBarState extends State<NarrationBar> {
       text: widget.text,
       inputComplete: widget.inputComplete,
       translationActive: widget.translationActive,
+      nextChapter: widget.nextChapter,
     );
   }
 
@@ -180,7 +185,7 @@ class _NarrationBarState extends State<NarrationBar> {
                     TextButton(onPressed: _start, child: const Text('Retry')),
                   ]),
                 ],
-                if (phase == NarrationPhase.ready && !_player.allAudioReady)
+                if (phase == NarrationPhase.ready && (!_player.allAudioReady || _player.waitingForAudio))
                   Align(
                     alignment: Alignment.centerLeft,
                     child: Text(_player.progressLabel,
@@ -253,6 +258,12 @@ class _NarrationBarState extends State<NarrationBar> {
                       ),
                     ],
                   ),
+                  if (_player.canAutoNext)
+                    FilterChip(
+                      label: const Text('Auto next chapter'),
+                      selected: _player.autoNext,
+                      onSelected: _player.setAutoNext,
+                    ),
                   Text('${_player.voiceLabel} · Offline audio', style: Theme.of(context).textTheme.bodySmall, overflow: TextOverflow.ellipsis),
                   if (_player.error != null) Text(_player.error!, style: TextStyle(color: colors.error)),
                 ],
