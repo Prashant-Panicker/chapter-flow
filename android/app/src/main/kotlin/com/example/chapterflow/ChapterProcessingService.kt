@@ -21,6 +21,7 @@ class ChapterProcessingService : Service() {
         private const val NOTIFICATION = 4512
         private const val STOP = "chapterflow.STOP_PROCESSING"
         var onInterrupted: (() -> Unit)? = null
+        var onStarted: ((Boolean) -> Unit)? = null
         var requested = false
     }
 
@@ -41,7 +42,7 @@ class ChapterProcessingService : Service() {
         }
         try {
             startForeground(NOTIFICATION, notification())
-            if (wakeLock == null) {
+            if (wakeLock?.isHeld != true) {
                 val manager = getSystemService(POWER_SERVICE) as PowerManager
                 wakeLock = manager.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK, "ChapterFlow:processing"
@@ -50,7 +51,11 @@ class ChapterProcessingService : Service() {
                     acquire(6L * 60L * 60L * 1000L)
                 }
             }
+            onStarted?.invoke(true)
+            onStarted = null
         } catch (_: Exception) {
+            onStarted?.invoke(false)
+            onStarted = null
             requested = false
             onInterrupted?.invoke()
             stopSelf()
