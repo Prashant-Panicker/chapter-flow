@@ -2,11 +2,12 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart';
 
 /// Reference-counted native foreground protection shared by translation,
 /// prefetch and synthesis. The service runs only while actual work is leased.
 class BackgroundProcessing {
-  BackgroundProcessing._() {
+  BackgroundProcessing._(this._channel, this._supportsForegroundService) {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'interrupted') {
         _protected = false;
@@ -16,8 +17,17 @@ class BackgroundProcessing {
     });
   }
 
-  static final instance = BackgroundProcessing._();
-  static const _channel = MethodChannel('chapterflow/background_processing');
+  static final instance = BackgroundProcessing._(
+    const MethodChannel('chapterflow/background_processing'),
+    () => Platform.isAndroid,
+  );
+
+  @visibleForTesting
+  factory BackgroundProcessing.forTest(MethodChannel channel) =>
+      BackgroundProcessing._(channel, () => true);
+
+  final MethodChannel _channel;
+  final bool Function() _supportsForegroundService;
   final Set<Object> _leases = {};
   final _interruptions = StreamController<void>.broadcast();
   Future<void> _operations = Future.value();
@@ -34,7 +44,7 @@ class BackgroundProcessing {
 
   Future<void> acquire(Object lease) => _serialize(() async {
         _leases.add(lease);
-        if (_protected || !Platform.isAndroid) return;
+        if (_protected || !_supportsForegroundService()) return;
         try {
           _protected = await _channel.invokeMethod<bool>('start')
               .timeout(const Duration(seconds: 8)) == true;
