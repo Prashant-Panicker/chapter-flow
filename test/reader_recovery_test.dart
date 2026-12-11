@@ -6,8 +6,10 @@ import 'package:chapterflow/models/glossary_entry.dart';
 import 'package:chapterflow/screens/offline_reader_screen.dart';
 import 'package:chapterflow/screens/reader_screen.dart';
 import 'package:chapterflow/services/translation_service.dart';
+import 'package:chapterflow/services/background_processing.dart';
 import 'package:chapterflow/services/next_chapter_prefetch.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -19,6 +21,90 @@ void main() {
     });
     browserNavigationUrl.value = null;
     rootTabIndex.value = 1;
+  });
+
+  testWidgets('foreground processing leases keep the service alive until every job is done',
+      (tester) async {
+    const channel = MethodChannel('chapterflow/test/leases');
+    final calls = <String>[];
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return call.method == 'start' ? true : null;
+    });
+    final background = BackgroundProcessing.forTest(channel);
+    final translation = Object();
+    final audio = Object();
+    await background.acquire(translation);
+    await background.acquire(audio);
+    expect(background.isProtected, isTrue);
+    expect(calls, ['start']);
+    await background.release(translation);
+    expect(background.isProtected, isTrue);
+    expect(calls, ['start']);
+    await background.release(audio);
+    expect(background.isProtected, isFalse);
+    expect(calls, ['start', 'stop']);
+    messenger.setMockMethodCallHandler(channel, null);
+  });
+
+  testWidgets('protected translation and next prefetch continue with no visible reader frames',
+      (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    const channel = MethodChannel('chapterflow/test/protected-reader');
+    final calls = <String>[];
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return call.method == 'start' ? true : null;
+    });
+    final background = BackgroundProcessing.forTest(channel);
+    final pending = Completer<String>();
+    var translations = 0;
+    var fetched = 0;
+    Future<TranslationService?> build() async => _Translator(
+      translate: (_, __, ___) {
+        translations++;
+        return translations == 1 ? pending.future : Future.value('Next ready');
+      },
+    );
+    const next = 'https://test.invalid/chapter/2';
+    await tester.pumpWidget(MaterialApp(
+      home: ReaderScreen(
+        url: 'https://test.invalid/chapter/1',
+        pageTitle: 'Chapter 1',
+        bodyText: 'current source',
+        bookTitle: 'Book',
+        nextUrl: next,
+        webViewController: _Controller(),
+        translatorBuilder: build,
+        backgroundProcessing: background,
+        prefetchPageLoader: (_) async {
+          fetched++;
+          return const PrefetchPage(next, {
+            'bookTitle': 'Book',
+            'chapterTitle': 'Chapter 2',
+            'bodyText': 'A different chapter with enough source text to be extracted.',
+          });
+        },
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(translations, 1);
+    expect(background.isProtected, isTrue);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    pending.complete('Current ready');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fetched, 1);
+    expect(translations, 2);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('Current ready'), findsOneWidget);
+    expect(translations, 2);
+    expect(background.isProtected, isFalse);
+    expect(calls, ['start', 'stop']);
+    messenger.setMockMethodCallHandler(channel, null);
   });
 
   testWidgets(

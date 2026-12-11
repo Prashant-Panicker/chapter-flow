@@ -69,6 +69,40 @@ Resume to continue from completed chunks. Disabling continuous translation
 cancels next-chapter prefetch and prevents future automatic starts; use **Cancel**
 to stop the active foreground translation.
 
+## Audiobook mode (Android)
+
+Tap Listen while a live chapter is translating or below a saved translation.
+ChapterFlow uses installed English Android TTS voices that explicitly support
+offline synthesis. Settings → Audiobook lets you choose and preview voices.
+
+Completed translation checkpoints feed an ordered queue of temporary local WAV
+segments. Playback starts after the first segment, while translation and
+synthesis continue. The player waits for more audio at the end of the available
+queue and resumes unless paused. No extra AI API request is made for narration.
+Seek and 5/10/15-second jumps work across generated chapter audio; the duration
+grows until the chapter is complete. Playback speed, sleep timer and saved
+listening position are supported.
+
+A user-visible Android data-sync foreground service and bounded partial wake
+lock protect active translation, next-chapter prefetch and local synthesis
+when the screen is locked or another app is open. A separate media playback
+foreground service supplies chapter-wide play/pause, seek, rewind, fast-forward
+and stop controls on the lock screen, notification and supported headsets.
+If Android refuses or times out the processing service, completed checkpoints
+remain saved. Android 15+ imposes foreground data-sync runtime limits; a
+force-stop, task removal or process termination is not continuous playback.
+Allow ChapterFlow notifications for the preparation notification.
+
+Enable Auto next chapter in the audiobook player (on by default) and Auto
+translation in the live reader to continue through successfully prefetched
+chapters. Offline playback continues through fully saved chapters only. The
+visible browser is synchronized when the app returns to the foreground.
+Unavailable chapters, disabled auto mode and failed prefetch stop the chain
+rather than skipping ahead. Stop preparation from the processing notification
+or close the player to cancel synthesis and clean up temporary files. Leaving
+the reader stops its session. The current implementation retains the reader
+and Flutter engine while backgrounded; it does not relaunch a killed process.
+
 ## Library
 
 The library holds one card per novel, showing the last chapter you actually

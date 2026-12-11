@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - feature/offline-audiobook-mode # Validate native speech/service changes before merge.
     paths-ignore:
       - '**/*.md'
       - 'LICENSE'

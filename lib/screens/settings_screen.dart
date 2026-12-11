@@ -5,6 +5,7 @@ import '../services/ai_provider.dart';
 import '../services/storage_service.dart';
 import '../services/translation_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/narration_voice_picker.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -354,6 +355,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               value: _gistMode,
               onChanged: _setGistMode,
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        _sectionCard(
+          title: 'Audiobook',
+          children: [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.record_voice_over_outlined),
+              title: const Text('Offline narration voice'),
+              subtitle: const Text('Find installed English voices, preview and select.'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => showNarrationVoicePicker(context),
+            ),
+            const Text(
+              'Speech is generated on your Android device. No extra AI API '
+              'requests or subscription are needed.',
+              style: TextStyle(color: AppTheme.textSecondary, height: 1.4),
             ),
           ],
         ),

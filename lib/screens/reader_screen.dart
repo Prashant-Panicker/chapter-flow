@@ -7,6 +7,8 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import '../models/chapter.dart';
 import '../models/glossary_entry.dart';
 import '../services/ai_provider.dart';
+import '../services/background_processing.dart';
+import '../services/narration_controller.dart';
 import '../services/extraction_js.dart';
 import '../services/js_result.dart';
 import '../services/next_chapter_prefetch.dart';
@@ -14,6 +16,8 @@ import '../services/storage_service.dart';
 import '../services/translation_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader_nav_bar.dart';
+import '../widgets/narration_bar.dart';
+import '../services/offline_speech.dart' show narrationFingerprint;
 import '../widgets/reader_title_header.dart';
 
 enum ReaderViewMode { english, bilingual, source }
@@ -33,6 +37,7 @@ class ReaderScreen extends StatefulWidget {
     this.tocUrl,
     this.translatorBuilder,
     this.prefetchPageLoader,
+    this.backgroundProcessing,
   });
 
   final String url;
@@ -47,6 +52,7 @@ class ReaderScreen extends StatefulWidget {
   final InAppWebViewController webViewController;
   final Future<TranslationService?> Function()? translatorBuilder;
   final PrefetchPageLoader? prefetchPageLoader;
+  final BackgroundProcessing? backgroundProcessing;
 
   @override
   State<ReaderScreen> createState() => _ReaderScreenState();
@@ -93,10 +99,40 @@ class _ReaderScreenState extends State<ReaderScreen>
   NextChapterPrefetch? _prefetchJob;
   Future<Chapter?>? _prefetchFuture;
   String? _prefetchStatus;
+  late final _background = widget.backgroundProcessing ?? BackgroundProcessing.instance;
+  StreamSubscription<void>? _backgroundInterruptions;
+  String? _deferredBrowserUrl;
+  Future<void>? _browserSync;
+  String? _pendingScrollRestore;
+
+  String get _narrationId => '$_url:$_translationMode:${narrationFingerprint(_rawText)}';
+
+  // Translation callbacks run independently of Flutter's rendering frames.
+  // In the background, widgets may not rebuild until the Activity resumes.
+  void _publishNarration() {
+    NarrationController.instance.updateChapter(
+      resumeId: _narrationId,
+      text: _translationComplete ? _translatedText : _completedParts.join('\n\n'),
+      inputComplete: _translationComplete,
+      translationActive: _translating && !_cancelRequested,
+    );
+  }
+
+  void _interruptBackground({required bool resume}) {
+    if (!mounted) return;
+    _cancelNextPrefetch();
+    if (_translating) {
+      _resumeTranslation = resume;
+      _cancelRequested = true;
+      _activeTranslator?.cancel();
+    }
+    _publishNarration();
+  }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_backgroundInterruptions?.cancel());
     _cancelRequested = true;
     _activeTranslator?.cancel();
     _titleTranslator?.dispose();
@@ -111,6 +147,9 @@ class _ReaderScreenState extends State<ReaderScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _backgroundInterruptions = _background.interruptions.listen((_) {
+      _interruptBackground(resume: false);
+    });
     _url = widget.url;
     _pageTitle = widget.pageTitle;
     _rawText = widget.bodyText;
@@ -129,20 +168,17 @@ class _ReaderScreenState extends State<ReaderScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _resumeAfterBackground();
+      unawaited(_syncBrowserOnReturn());
       _scheduleNextPrefetch();
       return;
     }
     _persistProgress();
-    // `inactive` fires for transient events (app switcher, control centre,
-    // permission dialogs); only paused/detached mean the app left the foreground.
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.detached) {
-      _cancelNextPrefetch();
-      if (_translating) {
-        _resumeTranslation = true;
-        _cancelRequested = true;
-        _activeTranslator?.cancel();
-      }
+    // An acknowledged Android foreground service keeps work alive even
+    // when Flutter stops rendering. If it cannot start, fall back to the
+    // previous checkpoint-and-resume behaviour.
+    if (state == AppLifecycleState.detached ||
+        (state == AppLifecycleState.paused && !_background.isProtected)) {
+      _interruptBackground(resume: true);
     }
   }
 
@@ -241,8 +277,17 @@ class _ReaderScreenState extends State<ReaderScreen>
       _chunkCurrent = 0;
       _chunkTotal = 0;
     });
+    final lease = Object();
     TranslationService? translator;
     try {
+      await _background.acquire(lease);
+      if (!mounted || _cancelRequested) return;
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if (lifecycle == AppLifecycleState.paused && !_background.isProtected) {
+        _resumeTranslation = true;
+        return;
+      }
+      _publishNarration();
       translator = await _buildTranslator();
       if (translator == null || !mounted) return;
       _activeTranslator = translator;
@@ -255,6 +300,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
       _translationMode = translator.mode.name;
       _translationComplete = false;
+      _publishNarration();
       final resumeChunks = _checkpointChunks;
       final resumeParts = List<String>.from(_completedParts);
       final seriesKey = Chapter.seriesKeyFor(
@@ -322,12 +368,16 @@ class _ReaderScreenState extends State<ReaderScreen>
         },
         onChunkComplete: (completed, total, parts) async {
           if (_translationAttemptId != attemptId) return;
-          _checkpointChunks = completed;
-          _completedParts = List<String>.from(parts);
+          if (!mounted) return;
+          setState(() {
+            _checkpointChunks = completed;
+            _completedParts = List<String>.from(parts);
+          });
           await _saveChapter(
             checkpointChunks: completed,
             checkpointParts: _completedParts,
           );
+          if (mounted && _translationAttemptId == attemptId) _publishNarration();
         },
       );
 
@@ -356,13 +406,15 @@ class _ReaderScreenState extends State<ReaderScreen>
           _translating = false;
           _translationStatus = null;
         });
+        _publishNarration();
         if (_resumeTranslation) {
           _resumeAfterBackground();
-        } else {
+        } else if (!_cancelRequested) {
           _scheduleNextPrefetch();
           _resolveEnglishTitles();
         }
       }
+      await _background.release(lease);
     }
   }
 
@@ -433,7 +485,8 @@ class _ReaderScreenState extends State<ReaderScreen>
         _translating ||
         _busy ||
         target == null ||
-        (lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed &&
+            !_background.isProtected && !NarrationController.instance.isPlaying) ||
         !NextChapterPrefetch.canPrefetch(_url, target)) {
       return;
     }
@@ -454,20 +507,88 @@ class _ReaderScreenState extends State<ReaderScreen>
       },
     );
     _prefetchJob = job;
-    _prefetchFuture = job.run();
+    _prefetchFuture = _runProtectedPrefetch(job);
+  }
+
+  Future<Chapter?> _runProtectedPrefetch(NextChapterPrefetch job) async {
+    final lease = Object();
+    await _background.acquire(lease);
+    try {
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if (job.isCancelled || (lifecycle == AppLifecycleState.paused &&
+          !_background.isProtected && !NarrationController.instance.isPlaying)) {
+        job.cancel();
+        return null;
+      }
+      return await job.run();
+    } finally {
+      await _background.release(lease);
+    }
+  }
+
+  Future<void> _syncBrowserOnReturn() async {
+    final pending = _browserSync;
+    if (pending != null) await pending;
+    final target = _deferredBrowserUrl;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (!mounted || target == null ||
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed)) {
+      return;
+    }
+    _deferredBrowserUrl = null;
+    final sync = () async {
+      try {
+        await widget.webViewController.loadUrl(
+          urlRequest: URLRequest(url: WebUri(target)),
+        );
+      } catch (_) {
+        // The saved translation is still usable.
+      }
+    }();
+    _browserSync = sync;
+    await sync;
+    if (identical(_browserSync, sync)) _browserSync = null;
+  }
+
+  Future<NarrationChapter?> _nextNarrationChapter(bool Function() isCurrent) async {
+    final target = _nextUrl;
+    if (!mounted || !isCurrent() || _busy || !_continuousEnabled || target == null ||
+        !NextChapterPrefetch.canPrefetch(_url, target)) {
+      return null;
+    }
+    final source = _url;
+    _scheduleNextPrefetch();
+    final job = _prefetchJob;
+    final chapter = job?.targetUrl == target
+        ? await _prefetchFuture : null;
+    if (!mounted || !isCurrent() || _busy || !_continuousEnabled ||
+        _url != source || !identical(_prefetchJob, job) ||
+        chapter == null || !chapter.isFullyTranslated ||
+        chapter.translationMode != _translationMode) {
+      return null;
+    }
+    return NarrationChapter(
+      id: chapter.url,
+      resumeId: '${chapter.url}:${chapter.translationMode}:${narrationFingerprint(chapter.rawText)}',
+      title: chapter.displayChapterTitle,
+      book: chapter.displayBookTitle,
+      text: chapter.translatedText,
+      onSelected: () {
+        if (!mounted || _url != source) return;
+        _persistProgress();
+        _titleResolutionId++;
+        _titleTranslator?.cancel();
+        _cancelNextPrefetch();
+        unawaited(_openPrefetchedChapter(chapter));
+      },
+    );
   }
 
   Future<void> _openPrefetchedChapter(Chapter chapter) async {
-    // Start browser synchronization without waiting for the page to load:
-    // the extracted chapter and complete translation are already available.
-    try {
-      await widget.webViewController.loadUrl(
-        urlRequest: URLRequest(url: WebUri(chapter.url)),
-      );
-    } catch (_) {
-      // The saved chapter remains readable even if browser sync fails.
-    }
     if (!mounted) return;
+    // Adopt saved content immediately. Never navigate the visible WebView
+    // while locked; synchronize it when the reader returns to the foreground.
+    _deferredBrowserUrl = chapter.url;
     final bookChanged = _sourceBookTitle != chapter.bookTitle;
     setState(() {
       _url = chapter.url;
@@ -491,6 +612,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       _busy = false;
     });
     _restoreProgress(chapter.scrollPosition);
+    unawaited(_syncBrowserOnReturn());
     try {
       await StorageService.instance.touchLastRead(chapter.url);
     } catch (_) {
@@ -615,6 +737,10 @@ class _ReaderScreenState extends State<ReaderScreen>
     _titleResolutionId++;
     _titleTranslator?.cancel();
     setState(() => _busy = true);
+    await NarrationController.instance.stopSession();
+    if (!mounted) return;
+    await _syncBrowserOnReturn();
+    if (!mounted) return;
     try {
       final pending = _prefetchJob;
       if (pending != null && pending.targetUrl == targetUrl) {
@@ -757,6 +883,11 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
     _cancelNextPrefetch();
+    await NarrationController.instance.stopSession();
+    if (!mounted) return;
+    _deferredBrowserUrl = null;
+    await _browserSync;
+    if (!mounted) return;
     try {
       await widget.webViewController.loadUrl(
         urlRequest: URLRequest(url: WebUri(_tocUrl!)),
@@ -774,8 +905,12 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   void _restoreProgress(double fraction) {
+    final targetUrl = _url;
+    _pendingScrollRestore = targetUrl;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollController.hasClients) return;
+      if (!mounted || _url != targetUrl || _pendingScrollRestore != targetUrl) return;
+      _pendingScrollRestore = null;
+      if (!_scrollController.hasClients) return;
       final max = _scrollController.position.maxScrollExtent;
       final double target =
           max <= 0 ? 0.0 : (fraction * max).clamp(0.0, max).toDouble();
@@ -784,7 +919,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   void _persistProgress() {
-    if (_translating || !_scrollController.hasClients) return;
+    if (_translating || _pendingScrollRestore != null || !_scrollController.hasClients) return;
     final max = _scrollController.position.maxScrollExtent;
     if (max <= 0) return;
     unawaited(
@@ -951,21 +1086,40 @@ class _ReaderScreenState extends State<ReaderScreen>
           ),
         ],
       ),
-      bottomNavigationBar: ReaderNavBar(
-        hasPrev: _prevUrl != null,
-        hasNext: _nextUrl != null,
-        hasToc: _tocUrl != null,
-        autoTranslateEnabled: _continuousEnabled,
-        autoTranslateBusy: !_preferencesLoaded,
-        onAutoTranslateChanged: _setContinuousEnabled,
-        busy: _busy || _translating || !_preferencesLoaded,
-        onPrev: () {
-          if (_prevUrl != null) _navigate(_prevUrl!);
-        },
-        onNext: () {
-          if (_nextUrl != null) _navigate(_nextUrl!);
-        },
-        onToc: _openToc,
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_preferencesLoaded && !_busy)
+            NarrationBar(
+              key: const ValueKey('live-reader-narration'),
+              chapterId: _url,
+              resumeId: _narrationId,
+              title: _displayChapterTitle,
+              book: _displayBookTitle,
+              text: _translationComplete
+                  ? _translatedText
+                  : _completedParts.join('\n\n'),
+              inputComplete: _translationComplete,
+              translationActive: _translating,
+              nextChapter: _nextNarrationChapter,
+            ),
+          ReaderNavBar(
+            hasPrev: _prevUrl != null,
+            hasNext: _nextUrl != null,
+            hasToc: _tocUrl != null,
+            autoTranslateEnabled: _continuousEnabled,
+            autoTranslateBusy: !_preferencesLoaded,
+            onAutoTranslateChanged: _setContinuousEnabled,
+            busy: _busy || _translating || !_preferencesLoaded,
+            onPrev: () {
+              if (_prevUrl != null) _navigate(_prevUrl!);
+            },
+            onNext: () {
+              if (_nextUrl != null) _navigate(_nextUrl!);
+            },
+            onToc: _openToc,
+          ),
+        ],
       ),
     );
   }
