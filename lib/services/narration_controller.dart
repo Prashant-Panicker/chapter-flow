@@ -302,7 +302,9 @@ class NarrationController extends ChangeNotifier {
 
           if (phase == NarrationPhase.preparing) {
             await _maybeStartPlayback(generation);
-          } else if (atTail && player.currentIndex == oldIndex) {
+          } else if (index > 0 && oldIndex == index - 1 &&
+              player.currentIndex == oldIndex &&
+              (atTail || player.processingState == ProcessingState.completed)) {
             final resume = _wantsPlayback;
             await player.seek(Duration.zero, index: index);
             _check(generation);
@@ -390,7 +392,8 @@ class NarrationController extends ChangeNotifier {
 
   void _finishIfDrained() {
     if (phase != NarrationPhase.ready || !allAudioReady ||
-        _audio?.processingState != ProcessingState.completed) return;
+        _audio?.processingState != ProcessingState.completed ||
+        _audio?.currentIndex != completed - 1) return;
     _wantsPlayback = false;
     _sleepTimer?.cancel();
     sleepUntil = null;
