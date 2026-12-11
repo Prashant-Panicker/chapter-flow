@@ -36,9 +36,11 @@ class BackgroundProcessing {
         _leases.add(lease);
         if (_protected || !Platform.isAndroid) return;
         try {
-          _protected = await _channel.invokeMethod<bool>('start') == true;
+          _protected = await _channel.invokeMethod<bool>('start')
+              .timeout(const Duration(seconds: 8)) == true;
         } catch (_) {
           _protected = false;
+          try { await _channel.invokeMethod<void>('stop'); } catch (_) {}
         }
       });
 
