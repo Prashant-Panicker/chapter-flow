@@ -7,6 +7,7 @@ import '../models/chapter.dart';
 import '../services/storage_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader_nav_bar.dart';
+import '../widgets/reader_title_header.dart';
 
 enum _OfflineViewMode { english, bilingual, source }
 
@@ -160,28 +161,9 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
       backgroundColor: AppTheme.bg,
       appBar: AppBar(
         toolbarHeight: 64,
-        title: Column(
-          mainAxisSize: MainAxisSize.min,
-          mainAxisAlignment: MainAxisAlignment.center,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              widget.chapter.displayChapterTitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-            ),
-            Text(
-              widget.chapter.displayBookTitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 12,
-                color: AppTheme.textSecondary,
-                fontWeight: FontWeight.w400,
-              ),
-            ),
-          ],
+        title: ReaderTitleHeader(
+          chapterTitle: widget.chapter.displayChapterTitle,
+          bookTitle: widget.chapter.displayBookTitle,
         ),
         actions: [
           IconButton(

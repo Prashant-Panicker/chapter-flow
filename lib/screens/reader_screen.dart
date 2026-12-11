@@ -14,6 +14,7 @@ import '../services/storage_service.dart';
 import '../services/translation_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader_nav_bar.dart';
+import '../widgets/reader_title_header.dart';
 
 enum ReaderViewMode { english, bilingual, source }
 
@@ -828,27 +829,9 @@ class _ReaderScreenState extends State<ReaderScreen>
       backgroundColor: AppTheme.bg,
       appBar: AppBar(
         toolbarHeight: 64,
-        title: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              _displayChapterTitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-            ),
-            Text(
-              _displayBookTitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 12,
-                color: AppTheme.textSecondary,
-                fontWeight: FontWeight.w400,
-              ),
-            ),
-          ],
+        title: ReaderTitleHeader(
+          chapterTitle: _displayChapterTitle,
+          bookTitle: _displayBookTitle,
         ),
         actions: [
           IconButton(
