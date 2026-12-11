@@ -8,6 +8,7 @@ import '../services/storage_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader_nav_bar.dart';
 import '../widgets/narration_bar.dart';
+import '../services/offline_speech.dart' show narrationFingerprint;
 import '../widgets/reader_title_header.dart';
 
 enum _OfflineViewMode { english, bilingual, source }
@@ -249,6 +250,8 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
             NarrationBar(
               key: ValueKey(widget.chapter.url),
               chapterId: widget.chapter.url,
+              resumeId: '${widget.chapter.url}:${widget.chapter.translationMode}:'
+                  '${narrationFingerprint(widget.chapter.rawText)}',
               title: widget.chapter.displayChapterTitle,
               book: widget.chapter.displayBookTitle,
               text: widget.chapter.translatedText,
