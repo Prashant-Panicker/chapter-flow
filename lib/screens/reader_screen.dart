@@ -15,6 +15,7 @@ import '../services/translation_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader_nav_bar.dart';
 import '../widgets/narration_bar.dart';
+import '../services/offline_speech.dart' show narrationFingerprint;
 import '../widgets/reader_title_header.dart';
 
 enum ReaderViewMode { english, bilingual, source }
@@ -323,8 +324,11 @@ class _ReaderScreenState extends State<ReaderScreen>
         },
         onChunkComplete: (completed, total, parts) async {
           if (_translationAttemptId != attemptId) return;
-          _checkpointChunks = completed;
-          _completedParts = List<String>.from(parts);
+          if (!mounted) return;
+          setState(() {
+            _checkpointChunks = completed;
+            _completedParts = List<String>.from(parts);
+          });
           await _saveChapter(
             checkpointChunks: completed,
             checkpointParts: _completedParts,
@@ -955,14 +959,18 @@ class _ReaderScreenState extends State<ReaderScreen>
       bottomNavigationBar: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (_translationComplete && !_translating && !_busy &&
-              _translatedText.trim().isNotEmpty)
+          if (_preferencesLoaded && !_busy)
             NarrationBar(
               key: ValueKey('$_url:$_translationMode'),
               chapterId: _url,
+              resumeId: '$_url:$_translationMode:${narrationFingerprint(_rawText)}',
               title: _displayChapterTitle,
               book: _displayBookTitle,
-              text: _translatedText,
+              text: _translationComplete
+                  ? _translatedText
+                  : _completedParts.join('\n\n'),
+              inputComplete: _translationComplete,
+              translationActive: _translating,
             ),
           ReaderNavBar(
             hasPrev: _prevUrl != null,
