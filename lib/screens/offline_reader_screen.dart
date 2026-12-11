@@ -31,6 +31,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
   double _fontSize = StorageService.defaultFontSize;
   bool _continuousEnabled = false;
   bool _restoredPosition = false;
+  String? _pendingScrollRestore;
 
   @override
   void initState() {
@@ -71,15 +72,19 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
     final fraction = _chapter.scrollPosition;
     if (_restoredPosition) return;
     _restoredPosition = true;
+    final targetUrl = _chapter.url;
+    _pendingScrollRestore = targetUrl;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollController.hasClients) return;
+      if (!mounted || _chapter.url != targetUrl || _pendingScrollRestore != targetUrl) return;
+      _pendingScrollRestore = null;
+      if (!_scrollController.hasClients) return;
       final max = _scrollController.position.maxScrollExtent;
       _scrollController.jumpTo((fraction * max).clamp(0, max));
     });
   }
 
   void _persistProgress() {
-    if (!_scrollController.hasClients) return;
+    if (_pendingScrollRestore != null || !_scrollController.hasClients) return;
     final max = _scrollController.position.maxScrollExtent;
     if (max <= 0) return;
     unawaited(
