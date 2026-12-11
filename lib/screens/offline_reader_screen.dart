@@ -7,6 +7,7 @@ import '../models/chapter.dart';
 import '../services/storage_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader_nav_bar.dart';
+import '../widgets/narration_bar.dart';
 import '../widgets/reader_title_header.dart';
 
 enum _OfflineViewMode { english, bilingual, source }
@@ -241,18 +242,31 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
           ),
         ],
       ),
-      bottomNavigationBar: ReaderNavBar(
-        hasPrev: (widget.chapter.prevUrl ?? '').isNotEmpty,
-        hasNext: (widget.chapter.nextUrl ?? '').isNotEmpty,
-        hasToc: (widget.chapter.tocUrl ?? '').isNotEmpty,
-        onPrev: () =>
-            _follow(widget.chapter.prevUrl, label: 'Previous chapter'),
-        onNext: () => _follow(widget.chapter.nextUrl, label: 'Next chapter'),
-        onToc: () => _follow(widget.chapter.tocUrl, label: 'Contents'),
-        autoTranslateEnabled: _continuousEnabled,
-        autoTranslateBusy: false,
-        onAutoTranslateChanged: _setContinuousEnabled,
-        showAutoTranslate: false,
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (widget.chapter.isFullyTranslated)
+            NarrationBar(
+              key: ValueKey(widget.chapter.url),
+              chapterId: widget.chapter.url,
+              title: widget.chapter.displayChapterTitle,
+              book: widget.chapter.displayBookTitle,
+              text: widget.chapter.translatedText,
+            ),
+          ReaderNavBar(
+            hasPrev: (widget.chapter.prevUrl ?? '').isNotEmpty,
+            hasNext: (widget.chapter.nextUrl ?? '').isNotEmpty,
+            hasToc: (widget.chapter.tocUrl ?? '').isNotEmpty,
+            onPrev: () =>
+                _follow(widget.chapter.prevUrl, label: 'Previous chapter'),
+            onNext: () => _follow(widget.chapter.nextUrl, label: 'Next chapter'),
+            onToc: () => _follow(widget.chapter.tocUrl, label: 'Contents'),
+            autoTranslateEnabled: _continuousEnabled,
+            autoTranslateBusy: false,
+            onAutoTranslateChanged: _setContinuousEnabled,
+            showAutoTranslate: false,
+          ),
+        ],
       ),
     );
   }
