@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:path_provider/path_provider.dart';
@@ -14,6 +13,22 @@ import 'offline_speech.dart';
 import 'progressive_narration.dart';
 
 enum NarrationPhase { idle, preparing, ready, stopping, failed }
+
+class NarrationChapter {
+  const NarrationChapter({
+    required this.id, required this.resumeId, required this.title,
+    required this.book, required this.text, required this.onSelected,
+  });
+  final String id;
+  final String resumeId;
+  final String title;
+  final String book;
+  final String text;
+  final void Function() onSelected;
+}
+
+typedef NarrationNextChapter = Future<NarrationChapter?> Function(
+    bool Function() isCurrent);
 
 class _NarrationCancelled implements Exception {}
 
@@ -47,6 +62,20 @@ class NarrationController extends ChangeNotifier {
   final _background = BackgroundProcessing.instance;
   Object? _processingLease;
   String _resumeId = '';
+  NarrationNextChapter? _nextChapter;
+  bool _advancing = false;
+  bool autoNext = true;
+  bool get canAutoNext => _nextChapter != null;
+  bool ownsChapter(Object owner, String id) => owns(owner) && _resumeId == id;
+
+  void setAutoNext(bool enabled) {
+    autoNext = enabled;
+    final prefs = _prefs;
+    if (prefs != null) {
+      unawaited(prefs.setBool('narration_auto_next', enabled).then<void>((_) {}, onError: (Object _) {}));
+    }
+    notifyListeners();
+  }
   AudioPlayer? _audio;
   Object? _owner;
   Future<void>? _setup;
@@ -116,10 +145,11 @@ class NarrationController extends ChangeNotifier {
   bool get isPlaying => _wantsPlayback &&
       (phase == NarrationPhase.ready || phase == NarrationPhase.preparing);
   bool get allAudioReady => _inputComplete && completed == total;
-  bool get waitingForAudio => !allAudioReady &&
+  bool get waitingForAudio => _advancing || !allAudioReady &&
       (!_loaded || _audio?.processingState == ProcessingState.completed ||
           _audio?.processingState == ProcessingState.buffering);
   String get progressLabel {
+    if (_advancing) return 'Preparing next chapter…';
     if (!_initialized) return 'Checking offline voice…';
     if (waitingForAudio && completed < total) return 'Preparing audio…';
     if (waitingForAudio && !_inputComplete) {
@@ -191,6 +221,7 @@ class NarrationController extends ChangeNotifier {
     required String text,
     required bool inputComplete,
     required bool translationActive,
+    NarrationNextChapter? nextChapter,
   }) async {
     if (_owner != null) {
       if (owns(owner) && (phase == NarrationPhase.preparing || phase == NarrationPhase.ready)) return;
@@ -201,6 +232,8 @@ class NarrationController extends ChangeNotifier {
     final generation = ++_generation;
     _chapterId = chapterId;
     _resumeId = resumeId;
+    _nextChapter = nextChapter;
+    _advancing = false;
     _title = title;
     _book = book;
     _feed = NarrationFeed()..update(text);
@@ -240,19 +273,19 @@ class NarrationController extends ChangeNotifier {
     notifyListeners();
     _kick();
     _finishIfDrained();
-    if (allAudioReady) unawaited(_releaseProcessing());
+    if (allAudioReady && !_advancing) unawaited(_releaseProcessing());
   }
 
-  Future<void> _prepare(int generation, String resumeId) async {
+  Future<void> _prepare(int generation, String resumeId, {bool restorePosition = true}) async {
     try {
-      final lease = Object();
-      _processingLease = lease;
+      final lease = _processingLease ??= Object();
       await _background.acquire(lease);
       _check(generation);
       final prefs = await SharedPreferences.getInstance();
       _check(generation);
       _prefs = prefs;
       speed = (prefs.getDouble('narration_speed') ?? 1).clamp(0.5, 3.0).toDouble();
+      autoNext = prefs.getBool('narration_auto_next') ?? true;
       final savedSkip = prefs.getInt('narration_skip') ?? 10;
       skipSeconds = [5, 10, 15].contains(savedSkip) ? savedSkip : 10;
       final voices = await OfflineSpeech.voices();
@@ -265,7 +298,7 @@ class NarrationController extends ChangeNotifier {
       _voice = voice;
       voiceLabel = voice.label;
       _positionKey = 'narration_progressive_${narrationFingerprint('$resumeId|${voices.keyFor(voice)}')}';
-      _restore = _SavedPosition.parse(prefs.getString(_positionKey!));
+      _restore = restorePosition ? _SavedPosition.parse(prefs.getString(_positionKey!)) : null;
 
       final cache = await getTemporaryDirectory();
       _check(generation);
@@ -305,7 +338,7 @@ class NarrationController extends ChangeNotifier {
           (phase == NarrationPhase.preparing || phase == NarrationPhase.ready)) {
         if (completed < total) _kick();
         _finishIfDrained();
-        if (allAudioReady) unawaited(_releaseProcessing());
+        if (allAudioReady && !_advancing) unawaited(_releaseProcessing());
       }
     }));
   }
@@ -399,14 +432,9 @@ class NarrationController extends ChangeNotifier {
     _lastSaved = null;
     phase = NarrationPhase.ready;
     notifyListeners();
-    final lifecycle = WidgetsBinding.instance.lifecycleState;
-    if (_wantsPlayback && (_background.isProtected || lifecycle == null ||
-        lifecycle == AppLifecycleState.resumed)) {
-      _play();
-    } else {
-      _wantsPlayback = false;
-      notifyListeners();
-    }
+    // AudioService has already published the user-initiated buffering
+    // session before the first WAV is ready, including with the screen locked.
+    if (_wantsPlayback) _play();
   }
 
   Future<void> _fail(int generation, Object failure) async {
@@ -444,12 +472,80 @@ class NarrationController extends ChangeNotifier {
     if (phase != NarrationPhase.ready || !allAudioReady ||
         _audio?.processingState != ProcessingState.completed ||
         _audio?.currentIndex != completed - 1) return;
+    if (_advancing) return;
+    if (_wantsPlayback && autoNext && _nextChapter != null) {
+      _advancing = true;
+      notifyListeners();
+      unawaited(_advance(_generation));
+      return;
+    }
+    _endChapter();
+  }
+
+  void _endChapter() {
     _wantsPlayback = false;
     _sleepTimer?.cancel();
     sleepUntil = null;
-    final player = _audio!;
-    if (player.playing) unawaited(player.pause().catchError((Object _) {}));
+    final player = _audio;
+    if (player != null && player.playing) {
+      unawaited(player.pause().catchError((Object _) {}));
+    }
     _savePosition(force: true);
+    unawaited(_releaseProcessing());
+    notifyListeners();
+  }
+
+  Future<void> _advance(int generation) async {
+    try {
+      final callback = _nextChapter;
+      final next = await callback?.call(() => generation == _generation && autoNext);
+      _check(generation);
+      if (next == null || !autoNext) {
+        _advancing = false;
+        _endChapter();
+        return;
+      }
+      await _work;
+      _check(generation);
+      _savePosition(force: true);
+      phase = NarrationPhase.preparing;
+      await _serializeAudio(() async {
+        _check(generation);
+        await _audio?.stop();
+      });
+      _check(generation);
+      final old = _directory;
+      _directory = null;
+      if (old != null) {
+        try { await old.delete(recursive: true); } catch (_) {}
+      }
+      _check(generation);
+      _chapterId = next.id;
+      _resumeId = next.resumeId;
+      _title = next.title;
+      _book = next.book;
+      _feed = NarrationFeed()..update(next.text);
+      _timeline = NarrationTimeline();
+      _inputComplete = true;
+      _translationActive = false;
+      _initialized = false;
+      _loaded = false;
+      _positionKey = null;
+      _restore = null;
+      _advancing = false;
+      next.onSelected();
+      notifyListeners();
+      final setup = _prepare(generation, next.resumeId, restorePosition: false);
+      _setup = setup;
+      await setup;
+      if (identical(_setup, setup)) _setup = null;
+    } on _NarrationCancelled {
+      // The user stopped or left the reader during the handoff.
+    } catch (failure) {
+      if (_generation != generation) return;
+      _advancing = false;
+      await _fail(generation, failure);
+    }
   }
 
   Future<void> toggle() async {
@@ -459,6 +555,11 @@ class NarrationController extends ChangeNotifier {
       await _serializeAudio(() async {
         _check(generation);
         final player = _audio;
+        if (_advancing) {
+          _wantsPlayback = !_wantsPlayback;
+          notifyListeners();
+          return;
+        }
         if (_wantsPlayback) {
           _wantsPlayback = false;
           await player?.pause();
@@ -485,7 +586,7 @@ class NarrationController extends ChangeNotifier {
   }
 
   Future<void> seek(Duration target) async {
-    if (phase != NarrationPhase.ready || duration <= Duration.zero) return;
+    if (phase != NarrationPhase.ready || duration <= Duration.zero || _advancing) return;
     final generation = _generation;
     try {
       await _serializeAudio(() async {
@@ -570,6 +671,8 @@ class NarrationController extends ChangeNotifier {
   Future<void> _close() async {
     if (phase == NarrationPhase.ready) _savePosition(force: true);
     ++_generation;
+    _advancing = false;
+    _nextChapter = null;
     _wantsPlayback = false;
     phase = NarrationPhase.stopping;
     _sleepTimer?.cancel();
