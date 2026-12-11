@@ -37,6 +37,7 @@ class ReaderScreen extends StatefulWidget {
     this.tocUrl,
     this.translatorBuilder,
     this.prefetchPageLoader,
+    this.backgroundProcessing,
   });
 
   final String url;
@@ -51,6 +52,7 @@ class ReaderScreen extends StatefulWidget {
   final InAppWebViewController webViewController;
   final Future<TranslationService?> Function()? translatorBuilder;
   final PrefetchPageLoader? prefetchPageLoader;
+  final BackgroundProcessing? backgroundProcessing;
 
   @override
   State<ReaderScreen> createState() => _ReaderScreenState();
@@ -97,10 +99,11 @@ class _ReaderScreenState extends State<ReaderScreen>
   NextChapterPrefetch? _prefetchJob;
   Future<Chapter?>? _prefetchFuture;
   String? _prefetchStatus;
-  final _background = BackgroundProcessing.instance;
+  late final _background = widget.backgroundProcessing ?? BackgroundProcessing.instance;
   StreamSubscription<void>? _backgroundInterruptions;
   String? _deferredBrowserUrl;
   Future<void>? _browserSync;
+  String? _pendingScrollRestore;
 
   String get _narrationId => '$_url:$_translationMode:${narrationFingerprint(_rawText)}';
 
@@ -896,8 +899,12 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   void _restoreProgress(double fraction) {
+    final targetUrl = _url;
+    _pendingScrollRestore = targetUrl;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollController.hasClients) return;
+      if (!mounted || _url != targetUrl || _pendingScrollRestore != targetUrl) return;
+      _pendingScrollRestore = null;
+      if (!_scrollController.hasClients) return;
       final max = _scrollController.position.maxScrollExtent;
       final double target =
           max <= 0 ? 0.0 : (fraction * max).clamp(0.0, max).toDouble();
@@ -906,7 +913,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   void _persistProgress() {
-    if (_translating || !_scrollController.hasClients) return;
+    if (_translating || _pendingScrollRestore != null || !_scrollController.hasClients) return;
     final max = _scrollController.position.maxScrollExtent;
     if (max <= 0) return;
     unawaited(
