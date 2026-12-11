@@ -7,6 +7,8 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import '../models/chapter.dart';
 import '../models/glossary_entry.dart';
 import '../services/ai_provider.dart';
+import '../services/background_processing.dart';
+import '../services/narration_controller.dart';
 import '../services/extraction_js.dart';
 import '../services/js_result.dart';
 import '../services/next_chapter_prefetch.dart';
@@ -95,10 +97,37 @@ class _ReaderScreenState extends State<ReaderScreen>
   NextChapterPrefetch? _prefetchJob;
   Future<Chapter?>? _prefetchFuture;
   String? _prefetchStatus;
+  final _background = BackgroundProcessing.instance;
+  StreamSubscription<void>? _backgroundInterruptions;
+
+  String get _narrationId => '$_url:$_translationMode:${narrationFingerprint(_rawText)}';
+
+  // Translation callbacks run independently of Flutter's rendering frames.
+  // In the background, widgets may not rebuild until the Activity resumes.
+  void _publishNarration() {
+    NarrationController.instance.updateChapter(
+      resumeId: _narrationId,
+      text: _translationComplete ? _translatedText : _completedParts.join('\n\n'),
+      inputComplete: _translationComplete,
+      translationActive: _translating && !_cancelRequested,
+    );
+  }
+
+  void _interruptBackground({required bool resume}) {
+    if (!mounted) return;
+    _cancelNextPrefetch();
+    if (_translating) {
+      _resumeTranslation = resume;
+      _cancelRequested = true;
+      _activeTranslator?.cancel();
+    }
+    _publishNarration();
+  }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_backgroundInterruptions?.cancel());
     _cancelRequested = true;
     _activeTranslator?.cancel();
     _titleTranslator?.dispose();
@@ -113,6 +142,9 @@ class _ReaderScreenState extends State<ReaderScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _backgroundInterruptions = _background.interruptions.listen((_) {
+      _interruptBackground(resume: false);
+    });
     _url = widget.url;
     _pageTitle = widget.pageTitle;
     _rawText = widget.bodyText;
@@ -135,16 +167,12 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
     _persistProgress();
-    // `inactive` fires for transient events (app switcher, control centre,
-    // permission dialogs); only paused/detached mean the app left the foreground.
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.detached) {
-      _cancelNextPrefetch();
-      if (_translating) {
-        _resumeTranslation = true;
-        _cancelRequested = true;
-        _activeTranslator?.cancel();
-      }
+    // An acknowledged Android foreground service keeps work alive even
+    // when Flutter stops rendering. If it cannot start, fall back to the
+    // previous checkpoint-and-resume behaviour.
+    if (state == AppLifecycleState.detached ||
+        (state == AppLifecycleState.paused && !_background.isProtected)) {
+      _interruptBackground(resume: true);
     }
   }
 
@@ -243,8 +271,17 @@ class _ReaderScreenState extends State<ReaderScreen>
       _chunkCurrent = 0;
       _chunkTotal = 0;
     });
+    final lease = Object();
     TranslationService? translator;
     try {
+      await _background.acquire(lease);
+      if (!mounted || _cancelRequested) return;
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if (lifecycle == AppLifecycleState.paused && !_background.isProtected) {
+        _resumeTranslation = true;
+        return;
+      }
+      _publishNarration();
       translator = await _buildTranslator();
       if (translator == null || !mounted) return;
       _activeTranslator = translator;
@@ -257,6 +294,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
       _translationMode = translator.mode.name;
       _translationComplete = false;
+      _publishNarration();
       final resumeChunks = _checkpointChunks;
       final resumeParts = List<String>.from(_completedParts);
       final seriesKey = Chapter.seriesKeyFor(
@@ -333,6 +371,7 @@ class _ReaderScreenState extends State<ReaderScreen>
             checkpointChunks: completed,
             checkpointParts: _completedParts,
           );
+          if (mounted && _translationAttemptId == attemptId) _publishNarration();
         },
       );
 
@@ -361,13 +400,15 @@ class _ReaderScreenState extends State<ReaderScreen>
           _translating = false;
           _translationStatus = null;
         });
+        _publishNarration();
         if (_resumeTranslation) {
           _resumeAfterBackground();
-        } else {
+        } else if (!_cancelRequested) {
           _scheduleNextPrefetch();
           _resolveEnglishTitles();
         }
       }
+      await _background.release(lease);
     }
   }
 
@@ -438,7 +479,8 @@ class _ReaderScreenState extends State<ReaderScreen>
         _translating ||
         _busy ||
         target == null ||
-        (lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed &&
+            !_background.isProtected) ||
         !NextChapterPrefetch.canPrefetch(_url, target)) {
       return;
     }
@@ -459,7 +501,23 @@ class _ReaderScreenState extends State<ReaderScreen>
       },
     );
     _prefetchJob = job;
-    _prefetchFuture = job.run();
+    _prefetchFuture = _runProtectedPrefetch(job);
+  }
+
+  Future<Chapter?> _runProtectedPrefetch(NextChapterPrefetch job) async {
+    final lease = Object();
+    await _background.acquire(lease);
+    try {
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if (job.isCancelled || (lifecycle == AppLifecycleState.paused &&
+          !_background.isProtected)) {
+        job.cancel();
+        return null;
+      }
+      return await job.run();
+    } finally {
+      await _background.release(lease);
+    }
   }
 
   Future<void> _openPrefetchedChapter(Chapter chapter) async {
@@ -963,7 +1021,7 @@ class _ReaderScreenState extends State<ReaderScreen>
             NarrationBar(
               key: ValueKey('$_url:$_translationMode'),
               chapterId: _url,
-              resumeId: '$_url:$_translationMode:${narrationFingerprint(_rawText)}',
+              resumeId: _narrationId,
               title: _displayChapterTitle,
               book: _displayBookTitle,
               text: _translationComplete
