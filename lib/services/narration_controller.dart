@@ -9,26 +9,56 @@ import 'package:just_audio_background/just_audio_background.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'narration_wave_writer.dart';
 import 'offline_speech.dart';
+import 'progressive_narration.dart';
 
 enum NarrationPhase { idle, preparing, ready, stopping, failed }
 
 class _NarrationCancelled implements Exception {}
 
-/// One audio player for the application, allocated only when Listen is tapped.
-/// Reader instances own sessions; leaving the reader stops that chapter.
+class _SavedPosition {
+  const _SavedPosition(this.index, this.ms, this.fingerprint);
+  final int index;
+  final int ms;
+  final String fingerprint;
+
+  static _SavedPosition? parse(String? value) {
+    final parts = value?.split('|');
+    if (parts == null || parts.length != 3) return null;
+    final i = int.tryParse(parts[0]);
+    final ms = int.tryParse(parts[1]);
+    if (i == null || i < 0 || ms == null || ms < 0) return null;
+    return _SavedPosition(i, ms, parts[2]);
+  }
+}
+
+/// One player and one ordered synthesis worker. Only completed translations
+/// are accepted; independently finalized WAV files are appended to a playlist.
 class NarrationController extends ChangeNotifier {
   NarrationController._();
   static final instance = NarrationController._();
 
   AudioPlayer? _audio;
   Object? _owner;
+  Future<void>? _setup;
   Future<void>? _work;
   Future<void>? _closing;
+  Future<void> _audioOps = Future.value();
   Directory? _directory;
   SharedPreferences? _prefs;
   String? _positionKey;
+  _SavedPosition? _restore;
+  NarrationFeed _feed = NarrationFeed();
+  NarrationTimeline _timeline = NarrationTimeline();
+  OfflineVoice? _voice;
+  String _chapterId = '';
+  String _title = '';
+  String _book = '';
+  bool _inputComplete = false;
+  bool _translationActive = false;
+  bool _initialized = false;
+  bool _loaded = false;
+  bool _wantsPlayback = false;
   int _generation = 0;
   DateTime? _lastSaved;
   Timer? _sleepTimer;
@@ -36,17 +66,35 @@ class NarrationController extends ChangeNotifier {
 
   NarrationPhase phase = NarrationPhase.idle;
   String? error;
-  int completed = 0;
-  int total = 0;
+  int get completed => _timeline.length;
+  int get total => _feed.segments.length;
   double speed = 1;
   int skipSeconds = 10;
   String voiceLabel = '';
 
   bool owns(Object owner) => identical(_owner, owner);
-  bool get isPlaying => _audio?.playing == true &&
-      _audio?.processingState != ProcessingState.completed;
-  Duration get position => _audio?.position ?? Duration.zero;
-  Duration get duration => _audio?.duration ?? Duration.zero;
+  bool get isPlaying => _wantsPlayback &&
+      (phase == NarrationPhase.ready || phase == NarrationPhase.preparing);
+  bool get allAudioReady => _inputComplete && completed == total;
+  bool get waitingForAudio => !allAudioReady &&
+      (!_loaded || _audio?.processingState == ProcessingState.completed ||
+          _audio?.processingState == ProcessingState.buffering);
+  String get progressLabel {
+    if (!_initialized) return 'Checking offline voice…';
+    if (waitingForAudio && completed < total) return 'Preparing audio…';
+    if (waitingForAudio && !_inputComplete) {
+      return _translationActive
+          ? 'Waiting for next translated passage…'
+          : 'Translation paused — resume to hear more';
+    }
+    if (!allAudioReady) return 'More audio is being prepared';
+    return 'Chapter audio ready';
+  }
+
+  Duration get position => !_loaded
+      ? Duration.zero
+      : _timeline.position(_audio?.currentIndex ?? 0, _audio?.position ?? Duration.zero);
+  Duration get duration => _timeline.duration;
 
   AudioPlayer _player() {
     if (_audio != null) return _audio!;
@@ -57,21 +105,24 @@ class NarrationController extends ChangeNotifier {
       _savePosition();
       notifyListeners();
     });
-    player.durationStream.listen((_) {
+    player.currentIndexStream.listen((_) {
       if (phase == NarrationPhase.ready) notifyListeners();
     });
     player.playerStateStream.listen((state) {
       if (phase != NarrationPhase.ready) return;
+      // just_audio keeps playing=true at the end of a playlist. While the
+      // playlist is growing, that is our auto-resume intent. A system/media
+      // pause changes playing=false and prevents auto-resuming.
+      _wantsPlayback = state.playing;
       if (state.processingState == ProcessingState.completed) {
-        _sleepTimer?.cancel();
-        sleepUntil = null;
-        unawaited(player.pause().catchError((Object _) {}));
         _savePosition(force: true);
+        _finishIfDrained();
       }
       notifyListeners();
     });
-    player.errorStream.listen((failure) {
+    player.errorStream.listen((_) {
       if (phase == NarrationPhase.ready) {
+        _wantsPlayback = false;
         error = 'Audio playback failed. Close and try again.';
         phase = NarrationPhase.failed;
         notifyListeners();
@@ -84,36 +135,72 @@ class NarrationController extends ChangeNotifier {
     if (_generation != generation) throw _NarrationCancelled();
   }
 
+  Future<void> _serializeAudio(Future<void> Function() operation) {
+    final task = _audioOps.then((_) => operation());
+    _audioOps = task.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return task;
+  }
+
   Future<void> start({
     required Object owner,
     required String chapterId,
+    required String resumeId,
     required String title,
     required String book,
     required String text,
+    required bool inputComplete,
+    required bool translationActive,
   }) async {
     if (_owner != null) {
       if (owns(owner) && (phase == NarrationPhase.preparing || phase == NarrationPhase.ready)) return;
       await close(_owner!);
-      // Another reader may have acquired the shared player while closing.
       if (_owner != null) return;
     }
     _owner = owner;
     final generation = ++_generation;
+    _chapterId = chapterId;
+    _title = title;
+    _book = book;
+    _feed = NarrationFeed()..update(text);
+    _timeline = NarrationTimeline();
+    _inputComplete = inputComplete;
+    _translationActive = translationActive;
+    _initialized = false;
+    _loaded = false;
+    _wantsPlayback = true;
+    _voice = null;
+    _restore = null;
     phase = NarrationPhase.preparing;
     error = null;
-    completed = 0;
-    total = 0;
     voiceLabel = '';
     notifyListeners();
-    final work = _prepare(generation, chapterId, title, book, text);
-    _work = work;
-    await work;
-    if (identical(_work, work)) _work = null;
+    final setup = _prepare(generation, resumeId);
+    _setup = setup;
+    await setup;
+    if (identical(_setup, setup)) _setup = null;
   }
 
-  Future<void> _prepare(int generation, String chapterId, String title,
-      String book, String text) async {
-    NarrationWaveWriter? writer;
+  /// Called by the reader after a committed checkpoint, completion, or retry.
+  void update(Object owner, String text, {
+    required bool inputComplete,
+    required bool translationActive,
+  }) {
+    if (!owns(owner) ||
+        (phase != NarrationPhase.preparing && phase != NarrationPhase.ready)) return;
+    if (!_feed.update(text)) {
+      // A restarted translation no longer matches the spoken text. Stop rather
+      // than playing a mixture of two different translations.
+      unawaited(close(owner));
+      return;
+    }
+    _inputComplete = inputComplete;
+    _translationActive = translationActive;
+    notifyListeners();
+    _kick();
+    _finishIfDrained();
+  }
+
+  Future<void> _prepare(int generation, String resumeId) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       _check(generation);
@@ -128,17 +215,15 @@ class NarrationController extends ChangeNotifier {
       if (voice == null) {
         throw StateError('Choose an installed offline English voice in Narration settings.');
       }
+      _voice = voice;
       voiceLabel = voice.label;
-      final chunks = splitNarration(text);
-      if (chunks.isEmpty) throw StateError('This chapter has no translated text.');
-      total = chunks.length;
-      notifyListeners();
+      _positionKey = 'narration_progressive_${narrationFingerprint('$resumeId|${voices.keyFor(voice)}')}';
+      _restore = _SavedPosition.parse(prefs.getString(_positionKey!));
 
       final cache = await getTemporaryDirectory();
       _check(generation);
       final root = Directory('${cache.path}/chapterflow_narration');
       await root.create(recursive: true);
-      // A previous process may have died before its session was cleaned up.
       await for (final entry in root.list()) {
         _check(generation);
         if (entry is Directory && entry.path.split(Platform.pathSeparator).last.startsWith('session-')) {
@@ -146,73 +231,154 @@ class NarrationController extends ChangeNotifier {
         }
       }
       _check(generation);
-      final directory = await root.createTemp('session-');
-      _directory = directory;
+      _directory = await root.createTemp('session-');
       _check(generation);
-      final output = File('${directory.path}/chapter.wav');
-      final segment = File('${directory.path}/segment.wav');
-      writer = NarrationWaveWriter(output);
-      for (final chunk in chunks) {
-        _check(generation);
-        await OfflineSpeech.synthesize(voice.id, chunk, segment.path);
-        _check(generation);
-        await writer.append(segment);
-        await segment.delete();
-        _check(generation);
-        completed++;
-        notifyListeners();
-      }
-      await writer.finish();
-      _check(generation);
-
-      // Different source translations and different voices have independent positions.
-      _positionKey = 'narration_position_${narrationFingerprint('$chapterId|${voices.keyFor(voice)}|$text')}';
-      final player = _player();
-      final length = await player.setAudioSource(AudioSource.uri(
-        output.uri,
-        tag: MediaItem(id: chapterId, title: title, album: book, artist: voiceLabel),
-      ));
-      _check(generation);
-      final saved = prefs.getInt(_positionKey!) ?? 0;
-      if (length != null && saved > 0 && saved < length.inMilliseconds - 1000) {
-        await player.seek(Duration(milliseconds: saved));
-      }
-      _check(generation);
-      await player.setSpeed(speed);
-      _check(generation);
-      _lastSaved = null;
-      phase = NarrationPhase.ready;
+      _initialized = true;
       notifyListeners();
-      // A media foreground service cannot always be started from the background.
-      // If the user locked the phone while preparing audio, leave it ready.
-      final lifecycle = WidgetsBinding.instance.lifecycleState;
-      if (lifecycle == null || lifecycle == AppLifecycleState.resumed) _play();
+      _kick();
     } on _NarrationCancelled {
-      // close() handles cleanup after this task finishes.
+      // close waits for setup before removing its directory.
     } catch (failure) {
-      if (_generation == generation) {
-        await OfflineSpeech.cancel();
-        if (_generation == generation) {
-          error = failure is PlatformException
-              ? failure.message ?? 'Offline speech unavailable.'
-              : failure is StateError
-                  ? failure.message.toString()
-                  : 'Could not prepare offline audio. Check your voice and try again.';
-          phase = NarrationPhase.failed;
-          notifyListeners();
-        }
-      }
-    } finally {
-      await writer?.close();
+      await _fail(generation, failure);
     }
+  }
+
+  void _kick() {
+    if (!_initialized || _work != null ||
+        (phase != NarrationPhase.preparing && phase != NarrationPhase.ready)) return;
+    if (completed >= total && (_loaded || !_inputComplete)) return;
+    final generation = _generation;
+    final work = _pump(generation);
+    _work = work;
+    unawaited(work.whenComplete(() {
+      if (identical(_work, work)) _work = null;
+      if (_generation == generation &&
+          (phase == NarrationPhase.preparing || phase == NarrationPhase.ready)) {
+        if (completed < total) _kick();
+        _finishIfDrained();
+      }
+    }));
+  }
+
+  Future<void> _pump(int generation) async {
+    try {
+      while (completed < total) {
+        _check(generation);
+        final index = completed;
+        final segment = File('${_directory!.path}/segment-$index.wav');
+        await OfflineSpeech.synthesize(_voice!.id, _feed.segments[index], segment.path);
+        _check(generation);
+        final length = await readNarrationDuration(segment);
+        _check(generation);
+        await _serializeAudio(() async {
+          _check(generation);
+          final player = _player();
+          final source = AudioSource.uri(
+            segment.uri,
+            tag: MediaItem(
+              id: '$_chapterId#narration-$index',
+              title: _title,
+              album: _book,
+              artist: voiceLabel,
+              duration: length,
+            ),
+          );
+          // Capture the old tail before adding. If the playlist finished while
+          // we generated this file, explicitly move to the newly available one.
+          final oldIndex = player.currentIndex;
+          final atTail = _loaded && index > 0 && oldIndex == index - 1 &&
+              (player.processingState == ProcessingState.completed ||
+                  player.position >= _timeline.segmentDuration(index - 1));
+          if (!_loaded) {
+            await player.setAudioSource(source);
+            _loaded = true;
+          } else {
+            await player.addAudioSource(source);
+          }
+          _check(generation);
+          _timeline.append(length);
+
+          if (phase == NarrationPhase.preparing) {
+            await _maybeStartPlayback(generation);
+          } else if (atTail && player.currentIndex == oldIndex) {
+            final resume = _wantsPlayback;
+            await player.seek(Duration.zero, index: index);
+            _check(generation);
+            if (resume && _wantsPlayback) _play();
+          }
+          notifyListeners();
+        });
+      }
+      if (phase == NarrationPhase.preparing && _loaded) {
+        await _serializeAudio(() => _maybeStartPlayback(generation));
+      }
+      if (total == 0 && _inputComplete) {
+        throw StateError('This chapter has no translated text.');
+      }
+    } on _NarrationCancelled {
+      // close owns cleanup.
+    } catch (failure) {
+      await _fail(generation, failure);
+    }
+  }
+
+  Future<void> _maybeStartPlayback(int generation) async {
+    _check(generation);
+    final player = _audio;
+    if (!_loaded || player == null || phase != NarrationPhase.preparing) return;
+    final saved = _restore;
+    if (saved != null && saved.index >= completed &&
+        (!allAudioReady && (_translationActive || completed < total))) {
+      return; // Generate the saved listening point before resuming it.
+    }
+    if (saved != null && saved.index < completed &&
+        _feed.fingerprintThrough(saved.index) == saved.fingerprint) {
+      final atEnd = allAudioReady && saved.index == completed - 1 &&
+          saved.ms >= _timeline.segmentDuration(saved.index).inMilliseconds - 500;
+      if (!atEnd) {
+        final offset = saved.ms.clamp(0, _timeline.segmentDuration(saved.index).inMilliseconds).toInt();
+        await player.seek(Duration(milliseconds: offset), index: saved.index);
+      }
+    }
+    _restore = null;
+    _check(generation);
+    await player.setSpeed(speed);
+    _check(generation);
+    _lastSaved = null;
+    phase = NarrationPhase.ready;
+    notifyListeners();
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (_wantsPlayback && (lifecycle == null || lifecycle == AppLifecycleState.resumed)) {
+      _play();
+    } else {
+      _wantsPlayback = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _fail(int generation, Object failure) async {
+    if (_generation != generation) return;
+    await OfflineSpeech.cancel();
+    if (_generation != generation) return;
+    _wantsPlayback = false;
+    try { await _audio?.pause(); } catch (_) {}
+    if (_generation != generation) return;
+    error = failure is PlatformException
+        ? failure.message ?? 'Offline speech unavailable.'
+        : failure is StateError
+            ? failure.message.toString()
+            : 'Could not prepare offline audio. Check your voice and try again.';
+    phase = NarrationPhase.failed;
+    notifyListeners();
   }
 
   void _play() {
     final player = _audio;
-    if (player == null || phase != NarrationPhase.ready) return;
+    if (player == null || phase != NarrationPhase.ready || !_wantsPlayback) return;
     final generation = _generation;
     unawaited(player.play().catchError((Object _) {
       if (_generation == generation && phase == NarrationPhase.ready) {
+        _wantsPlayback = false;
         error = 'Could not start playback. Close and try again.';
         phase = NarrationPhase.failed;
         notifyListeners();
@@ -220,21 +386,44 @@ class NarrationController extends ChangeNotifier {
     }));
   }
 
+  void _finishIfDrained() {
+    if (phase != NarrationPhase.ready || !allAudioReady ||
+        _audio?.processingState != ProcessingState.completed) return;
+    _wantsPlayback = false;
+    _sleepTimer?.cancel();
+    sleepUntil = null;
+    final player = _audio!;
+    if (player.playing) unawaited(player.pause().catchError((Object _) {}));
+    _savePosition(force: true);
+  }
+
   Future<void> toggle() async {
-    final player = _audio;
-    if (phase != NarrationPhase.ready || player == null) return;
+    if (phase != NarrationPhase.ready && phase != NarrationPhase.preparing) return;
+    final generation = _generation;
     try {
-      if (isPlaying) {
-        await player.pause();
-        _savePosition(force: true);
-      } else {
-        if (player.processingState == ProcessingState.completed ||
-            (duration > Duration.zero && position >= duration)) {
-          await player.seek(Duration.zero);
+      await _serializeAudio(() async {
+        _check(generation);
+        final player = _audio;
+        if (_wantsPlayback) {
+          _wantsPlayback = false;
+          await player?.pause();
+          if (phase == NarrationPhase.ready) _savePosition(force: true);
+        } else {
+          _wantsPlayback = true;
+          if (phase == NarrationPhase.ready && player != null) {
+            if (allAudioReady && player.processingState == ProcessingState.completed) {
+              await player.seek(Duration.zero, index: 0);
+            }
+            _check(generation);
+            _play();
+          }
         }
-        _play();
-      }
+        notifyListeners();
+      });
+    } on _NarrationCancelled {
+      // Session closed while the action was queued.
     } catch (_) {
+      if (_generation != generation) return;
       error = 'Could not change playback. Try again.';
       notifyListeners();
     }
@@ -242,11 +431,20 @@ class NarrationController extends ChangeNotifier {
 
   Future<void> seek(Duration target) async {
     if (phase != NarrationPhase.ready || duration <= Duration.zero) return;
-    final ms = target.inMilliseconds.clamp(0, duration.inMilliseconds).toInt();
+    final generation = _generation;
     try {
-      await _audio!.seek(Duration(milliseconds: ms));
-      _savePosition(force: true);
+      await _serializeAudio(() async {
+        _check(generation);
+        final point = _timeline.locate(target);
+        await _audio!.seek(point.offset, index: point.index);
+        _check(generation);
+        _savePosition(force: true);
+        if (_wantsPlayback) _play();
+      });
+    } on _NarrationCancelled {
+      return;
     } catch (_) {
+      if (_generation != generation) return;
       error = 'Could not seek in the current audio.';
     }
     notifyListeners();
@@ -280,6 +478,7 @@ class NarrationController extends ChangeNotifier {
     if (interval != null) {
       _sleepTimer = Timer(interval, () {
         sleepUntil = null;
+        _wantsPlayback = false;
         final player = _audio;
         if (phase == NarrationPhase.ready && player != null) {
           unawaited(player.pause().catchError((Object _) {}));
@@ -294,12 +493,18 @@ class NarrationController extends ChangeNotifier {
   void _savePosition({bool force = false}) {
     final key = _positionKey;
     final prefs = _prefs;
-    if (key == null || prefs == null || _audio == null || duration == Duration.zero) return;
+    final player = _audio;
+    final index = player?.currentIndex;
+    if (key == null || prefs == null || player == null || index == null ||
+        index < 0 || index >= completed || phase != NarrationPhase.ready) return;
     final now = DateTime.now();
     if (!force && _lastSaved != null &&
         now.difference(_lastSaved!) < const Duration(seconds: 5)) return;
     _lastSaved = now;
-    unawaited(prefs.setInt(key, position.inMilliseconds).then<void>((_) {}, onError: (Object _) {}));
+    final ms = player.position.inMilliseconds
+        .clamp(0, _timeline.segmentDuration(index).inMilliseconds).toInt();
+    final value = '$index|$ms|${_feed.fingerprintThrough(index)}';
+    unawaited(prefs.setString(key, value).then<void>((_) {}, onError: (Object _) {}));
   }
 
   Future<void> close(Object owner) {
@@ -310,12 +515,15 @@ class NarrationController extends ChangeNotifier {
   Future<void> _close() async {
     if (phase == NarrationPhase.ready) _savePosition(force: true);
     ++_generation;
+    _wantsPlayback = false;
     phase = NarrationPhase.stopping;
     _sleepTimer?.cancel();
     sleepUntil = null;
     notifyListeners();
     await OfflineSpeech.cancel();
+    try { await _setup; } catch (_) {}
     try { await _work; } catch (_) {}
+    try { await _audioOps; } catch (_) {}
     try { await _audio?.stop(); } catch (_) {}
     final directory = _directory;
     _directory = null;
@@ -324,6 +532,9 @@ class NarrationController extends ChangeNotifier {
     }
     _positionKey = null;
     _owner = null;
+    _initialized = false;
+    _loaded = false;
+    _voice = null;
     error = null;
     phase = NarrationPhase.idle;
     notifyListeners();
