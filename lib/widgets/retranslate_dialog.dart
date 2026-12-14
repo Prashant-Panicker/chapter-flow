@@ -110,11 +110,13 @@ class _RetranslateDialogState extends State<_RetranslateDialog> {
     } on TranslationCancelledException {
       if (mounted) Navigator.pop(context);
     } catch (_) {
-      if (mounted) setState(() {
-        _error = 'Retranslation failed. Previous chapter kept.';
-        _running = false;
-        _saving = false;
-      });
+      if (mounted) {
+        setState(() {
+          _error = 'Retranslation failed. Previous chapter kept.';
+          _running = false;
+          _saving = false;
+        });
+      }
     } finally {
       _translator?.dispose();
       _translator = null;
