@@ -1,3 +1,10 @@
+// Shared by all three translation styles.
+const String kWebsiteChromeRule =
+    'Output only the novel narrative. Omit actual website interface text '
+    '(bookmark buttons, navigation, font settings, login prompts, ads, '
+    'and similar page controls). Preserve fictional in-story interfaces '
+    'and dialogue; never remove narrative simply because it mentions a control.';
+
 const String kSystemPrompt =
     'You are an expert translator of web novels written in any language. '
     'Detect the source language automatically and translate the provided text '
@@ -112,4 +119,8 @@ const String kGlossarySystemPrompt =
     '\n'
     'type is a short free-form description, for example "protagonist", '
     '"organisation", "place", "technique", "artifact", "species", or "rank".\n'
-    'Include only recurring or plot-relevant terms. At most 40 entries.';
+    'Include only recurring or plot-relevant terms. If a real website control '
+    'is present as standalone text, mark it exactly as type "interface label" '
+    'so the application can exclude it rather than preserve it in translation. '
+    'Never classify fictional in-story interfaces or dialogue as website controls. '
+    'At most 40 entries.';

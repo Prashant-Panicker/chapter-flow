@@ -222,6 +222,17 @@ void main() {
     expect(find.text('Current translation'), findsOneWidget);
     expect(fetched, 1);
     expect(translations, 2);
+    // Opening, searching, and closing without editing must not replace the job.
+    await tester.tap(find.byTooltip('Chapter options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Manage glossary'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'nothing');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Done'));
+    await tester.pumpAndSettle();
+    expect(fetched, 1);
+    expect(translations, 2);
     await tester.tap(find.byTooltip('Next'));
     await tester.pump();
     expect(translations, 2);

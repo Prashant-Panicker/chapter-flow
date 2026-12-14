@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../main.dart' show browserNavigationUrl, rootTabIndex;
 import '../models/chapter.dart';
 import '../services/storage_service.dart';
+import '../services/interface_labels.dart';
 import '../services/narration_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader_nav_bar.dart';
@@ -139,9 +140,9 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
   }
 
   Future<void> _manageGlossary() async {
-    await NarrationController.instance.stopSession();
-    if (!mounted) return;
-    await showGlossaryManager(context, _chapter.seriesKey);
+    await showGlossaryManager(context, _chapter.seriesKey,
+      beforeChange: NarrationController.instance.stopSession);
+    if (mounted) setState(() {});
   }
 
   Future<void> _retranslate() async {
@@ -187,7 +188,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
       resumeId: '${next.url}:${next.translationMode}:${narrationFingerprint(next.rawText)}',
       title: next.displayChapterTitle,
       book: next.displayBookTitle,
-      text: next.translatedText,
+      text: _cleanEnglish(next),
       onSelected: () {
         if (!mounted || _chapter.url != source) return;
         _persistProgress();
@@ -218,19 +219,24 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
     rootTabIndex.value = 0;
   }
 
+  String _cleanEnglish(Chapter chapter) => InterfaceLabels.stripTranslation(
+    chapter.translatedText, chapter.rawText,
+    StorageService.instance.glossaryFor(chapter.seriesKey),
+  );
+
   String get _text {
     final c = _chapter;
     switch (_mode) {
       case _OfflineViewMode.english:
         return c.translatedText.isEmpty
             ? '(No translation saved for this chapter.)'
-            : c.translatedText;
+            : _cleanEnglish(c);
       case _OfflineViewMode.source:
         return c.rawText;
       case _OfflineViewMode.bilingual:
         final eng = c.translatedText.isEmpty
             ? '(No translation saved.)'
-            : c.translatedText;
+            : _cleanEnglish(c);
         return '${c.rawText}\n\n──── English ────\n\n$eng';
     }
   }
@@ -354,7 +360,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
                   '${narrationFingerprint(_chapter.rawText)}',
               title: _chapter.displayChapterTitle,
               book: _chapter.displayBookTitle,
-              text: _chapter.translatedText,
+              text: _cleanEnglish(_chapter),
               nextChapter: _nextNarrationChapter,
             ),
           ReaderNavBar(
