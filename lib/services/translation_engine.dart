@@ -93,11 +93,15 @@ class TranslationEngine {
     List<GlossaryEntry> glossary,
   ) {
     if (glossary.isEmpty) return const [];
-    final matches =
-        glossary.where((e) => chunk.contains(e.source)).toList(growable: false);
+    final locked = glossary.where((e) => e.locked).map((e) => e.source).toSet();
+    final matches = glossary.where((e) => chunk.contains(e.source) &&
+        (e.locked || !locked.contains(e.source))).toList(growable: false);
     if (matches.length <= maxInjectedTerms) return matches;
     final sorted = matches.toList()
-      ..sort((a, b) => b.source.length.compareTo(a.source.length));
+      ..sort((a, b) {
+        if (a.locked != b.locked) return a.locked ? -1 : 1;
+        return b.source.length.compareTo(a.source.length);
+      });
     return sorted.take(maxInjectedTerms).toList(growable: false);
   }
 
@@ -109,12 +113,13 @@ class TranslationEngine {
         terms.where((e) => e.style == GlossaryStyle.english).toList();
 
     String describe(GlossaryEntry e) => e.type.isEmpty
-        ? '${e.source} = ${e.english}'
-        : '${e.source} = ${e.english}  (${e.type})';
+        ? '${e.source} = ${e.english}${e.locked ? ' [USER LOCKED]' : ''}'
+        : '${e.source} = ${e.english}  (${e.type})${e.locked ? ' [USER LOCKED]' : ''}';
 
     final buffer = StringBuffer(
       'GLOSSARY for this novel. These renderings are already established — '
-      'reuse them exactly, do not invent alternatives.\n',
+      'reuse them exactly, do not invent alternatives. User-locked mappings '
+      'take priority. Never swap character identities or speakers.\n',
     );
     if (names.isNotEmpty) {
       buffer.writeln('\nUse these exact preserved or romanised names:');

@@ -105,7 +105,7 @@ class StorageService {
       if (pinned.contains(entry.pinKey)) continue;
       final existing = senses[entry.source] ?? const <GlossaryEntry>[];
       if (existing.length >= _maxSensesPerTerm) continue;
-      if (existing.any((e) => e.style == entry.style)) continue;
+      if (existing.any((e) => e.locked || e.style == entry.style)) continue;
 
       current.add(entry);
       pinned.add(entry.pinKey);
@@ -115,6 +115,52 @@ class StorageService {
     if (!added) return !capacityExceeded;
     await _glossaryBox.put(seriesKey, current);
     return !capacityExceeded;
+  }
+
+  /// Manual corrections replace the conflicting source mapping, and are pinned.
+  Future<void> editGlossary(String seriesKey, GlossaryEntry entry, {GlossaryEntry? previous}) async {
+    if (!_initialized) throw StateError('Library storage unavailable');
+    final current = glossaryFor(seriesKey).where((e) =>
+        e.source != entry.source && (previous == null || e.pinKey != previous.pinKey)).toList();
+    if (current.length >= _maxGlossaryEntries) throw StateError('Glossary full');
+    current.add(entry);
+    await _glossaryBox.put(seriesKey, current);
+    await invalidateGlossaryDependents(seriesKey);
+  }
+
+  Future<void> removeGlossaryEntry(String seriesKey, GlossaryEntry entry) async {
+    if (!_initialized) throw StateError('Library storage unavailable');
+    await _glossaryBox.put(seriesKey, glossaryFor(seriesKey)
+        .where((e) => e.pinKey != entry.pinKey).toList());
+    await invalidateGlossaryDependents(seriesKey);
+  }
+
+  Future<void> resetGlossary(String seriesKey) async {
+    if (!_initialized) throw StateError('Library storage unavailable');
+    await _glossaryBox.delete(seriesKey);
+    await invalidateGlossaryDependents(seriesKey);
+  }
+
+  /// Rebuild only terms present in this chapter; keep all user-locked terms.
+  Future<void> rebuildChapterGlossary(String seriesKey, String rawText,
+      List<GlossaryEntry> fresh) async {
+    if (!_initialized) throw StateError('Library storage unavailable');
+    final kept = glossaryFor(seriesKey)
+        .where((e) => e.locked || !rawText.contains(e.source)).toList();
+    await _glossaryBox.put(seriesKey, kept);
+    await mergeGlossary(seriesKey, fresh);
+    await invalidateGlossaryDependents(seriesKey);
+  }
+
+  /// Keep old completed, read chapters intact. Mark drafts and unread prefetch
+  /// results incompatible, so opening them live starts a fresh translation.
+  Future<void> invalidateGlossaryDependents(String seriesKey) async {
+    if (!_initialized) return;
+    final stale = _chaptersBox.values.where((c) => c.seriesKey == seriesKey &&
+        (!c.isFullyTranslated || c.lastReadAt.millisecondsSinceEpoch == 0)).toList();
+    for (final chapter in stale) {
+      await _chaptersBox.put(chapter.id, chapter.copyWith(checkpointVersion: -1));
+    }
   }
 
   // ---------------- Chapters (key = chapter URL / id) ----------------

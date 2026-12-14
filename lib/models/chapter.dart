@@ -79,6 +79,7 @@ class Chapter {
   bool canReuseTranslation(String source, String mode) =>
       rawText == source &&
       translationMode == mode &&
+      checkpointVersion >= 0 &&
       (isFullyTranslated ||
           (checkpointVersion == currentCheckpointVersion &&
               completedSourceChunks > 0 &&
