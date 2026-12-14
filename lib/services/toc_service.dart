@@ -31,22 +31,29 @@ class TocPage {
   static String? safeLink(String base, Object? value) {
     if (value is! String) return null;
     final origin = Uri.tryParse(base);
-    final uri = origin?.resolve(value);
+    final parsed = Uri.tryParse(value);
+    if (parsed == null) return null;
+    final uri = origin?.resolveUri(parsed);
     if (origin == null || uri == null || !['https', 'http'].contains(uri.scheme) ||
         origin.scheme != uri.scheme || origin.host != uri.host || origin.port != uri.port ||
-        uri.userInfo.isNotEmpty || uri.host.isEmpty) return null;
+        uri.userInfo.isNotEmpty || uri.host.isEmpty) {
+      return null;
+    }
     return uri.removeFragment().toString();
   }
 
   static TocPage parse(String url, Map<String, dynamic> data) {
     final entries = <TocEntry>[];
     final seen = <String>{};
-    for (final item in (data['entries'] as List? ?? const [])) {
+    final rawEntries = data['entries'];
+    for (final item in (rawEntries is List ? rawEntries.take(5000) : const [])) {
       if (item is! Map) continue;
       final link = safeLink(url, item['url']);
       final original = item['original'];
       if (link == null || link == url || original is! String ||
-          original.trim().isEmpty || original.length > 240 || !seen.add(link)) continue;
+          original.trim().isEmpty || original.length > 240 || !seen.add(link)) {
+        continue;
+      }
       final english = item['english'];
       entries.add(TocEntry(link, original.trim(),
           english: english is String && english.trim().isNotEmpty && english.length <= 240
@@ -158,7 +165,9 @@ class TocLoader {
         if (_cancelled) break;
         final actual = (await controller.getUrl())?.toString();
         if (actual == null || TocPage.safeLink(url, actual) == null ||
-            (await controller.getProgress() ?? 0) < 100) continue;
+            (await controller.getProgress() ?? 0) < 100) {
+          continue;
+        }
         final data = parseExtractResult(await controller.evaluateJavascript(source: tocExtractionJs));
         final page = TocPage.parse(url, data);
         final signature = jsonEncode(page.entries.map((e) => e.url).toList());

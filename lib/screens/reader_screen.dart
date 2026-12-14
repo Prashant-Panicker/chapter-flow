@@ -890,9 +890,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _openToc() async {
     final toc = _tocUrl;
     if (toc == null || _busy || _translating) return;
+    final openedFrom = _url;
     final selection = await showTranslatedToc(context,
       tocUrl: toc, currentUrl: _url, book: _displayBookTitle);
-    if (!mounted || selection == null) return;
+    if (!mounted || selection == null || _url != openedFrom) return;
     if (!selection.originalPage) {
       if (selection.url != _url) await _navigate(selection.url);
       return;

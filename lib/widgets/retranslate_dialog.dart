@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import '../models/chapter.dart';
@@ -32,7 +30,7 @@ class _RetranslateDialog extends StatefulWidget {
 
 class _RetranslateDialogState extends State<_RetranslateDialog> {
   final _storage = StorageService.instance;
-  late TranslationMode _mode = widget.mode;
+  TranslationMode get _mode => widget.mode;
   GlossaryRepair _repair = GlossaryRepair.existing;
   TranslationService? _translator;
   bool _running = false;
@@ -78,6 +76,9 @@ class _RetranslateDialogState extends State<_RetranslateDialog> {
         final locked = old.where((e) => e.locked).toList();
         fresh = await translator.extractGlossary(rawText: chapter.rawText, known: locked,
           shouldCancel: () => _cancelled || !mounted);
+        if (fresh.isEmpty && old.any((e) => !e.locked && chapter.rawText.contains(e.source))) {
+          throw StateError('No replacement glossary terms returned');
+        }
         final sources = locked.map((e) => e.source).toSet();
         // Keep the same one-binding-per-style invariant as stored glossaries.
         final seen = <String>{};
@@ -140,10 +141,7 @@ class _RetranslateDialogState extends State<_RetranslateDialog> {
             LinearProgressIndicator(value: _total == 0 ? null : _completed / _total),
           ])
         : SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-            DropdownButton<TranslationMode>(isExpanded: true, value: _mode,
-              items: [for (final mode in TranslationMode.values)
-                DropdownMenuItem(value: mode, child: Text(mode.label))],
-              onChanged: (value) { if (value != null) setState(() => _mode = value); }),
+            Text('Style: ${_mode.label}'),
             for (final repair in GlossaryRepair.values)
               ListTile(
                 dense: true, contentPadding: EdgeInsets.zero,

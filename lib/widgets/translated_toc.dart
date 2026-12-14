@@ -90,7 +90,7 @@ class _TocSheetState extends State<_TocSheet> {
       await TocCache.write(page);
       if (!mounted || !identical(_loader, loader)) return;
       _jumpToCurrent();
-      await _translateBatch();
+      await _translateBatch(nearCurrent: true);
     } catch (_) {
       if (mounted && identical(_loader, loader)) {
         setState(() { _loading = false; _error = 'Could not load contents.'; });
@@ -111,14 +111,14 @@ class _TocSheetState extends State<_TocSheet> {
     });
   }
 
-  Future<void> _translateBatch() async {
+  Future<void> _translateBatch({bool nearCurrent = false}) async {
     final page = _page;
     if (page == null || _translating || _loading) return;
     final visible = _visible;
     final currentIndex = visible.indexWhere((e) => e.url == _current);
-    final anchor = _scroll.hasClients
-        ? (_scroll.offset / _rowHeight).floor()
-        : currentIndex < 0 ? 0 : currentIndex;
+    final anchor = nearCurrent && currentIndex >= 0
+        ? (currentIndex - 2).clamp(0, visible.length).toInt()
+        : _scroll.hasClients ? (_scroll.offset / _rowHeight).floor() : 0;
     final ordered = <TocEntry>[
       ...visible.skip(anchor.clamp(0, visible.length).toInt()),
       ...visible.take(anchor.clamp(0, visible.length).toInt()),

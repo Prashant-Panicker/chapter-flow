@@ -178,7 +178,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
     final target = _chapter.nextUrl;
     if (!mounted || !isCurrent() || target == null || target == source) return null;
     final next = StorageService.instance.getChapter(target);
-    if (next == null || !next.isFullyTranslated ||
+    if (next == null || !next.isFullyTranslated || next.checkpointVersion < 0 ||
         next.translationMode != _chapter.translationMode) {
       return null;
     }
@@ -290,7 +290,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
             itemBuilder: (_) => [
               const PopupMenuItem(value: 'fullscreen', child: Text('Full screen')),
               PopupMenuItem(value: 'retranslate', enabled: _chapter.rawText.trim().isNotEmpty, child: const Text('Retranslate chapter')),
-              PopupMenuItem(value: 'glossary', enabled: true, child: const Text('Manage glossary')),
+              const PopupMenuItem(value: 'glossary', child: Text('Manage glossary')),
             ],
           ),
         ],

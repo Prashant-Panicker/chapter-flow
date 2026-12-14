@@ -6,7 +6,7 @@ import '../services/storage_service.dart';
 Future<bool> showGlossaryManager(BuildContext context, String seriesKey) async {
   final changed = await showModalBottomSheet<bool>(
     context: context, isScrollControlled: true, useSafeArea: true,
-    showDragHandle: true,
+    showDragHandle: true, isDismissible: false, enableDrag: false,
     builder: (_) => _GlossaryManager(seriesKey),
   );
   return changed ?? false;
@@ -67,7 +67,7 @@ class _GlossaryManagerState extends State<_GlossaryManager> {
     final entries = _storage.glossaryFor(widget.seriesKey).where((e) =>
         '${e.source} ${e.english} ${e.type}'.toLowerCase().contains(query)).toList()
       ..sort((a, b) => a.english.toLowerCase().compareTo(b.english.toLowerCase()));
-    return SizedBox(
+    return PopScope(canPop: !_busy, child: SizedBox(
       height: MediaQuery.sizeOf(context).height * .74,
       child: Padding(
         padding: EdgeInsets.fromLTRB(16, 0, 16, MediaQuery.viewInsetsOf(context).bottom.clamp(0.0, 140.0).toDouble()),
@@ -96,7 +96,7 @@ class _GlossaryManagerState extends State<_GlossaryManager> {
             })),
         ]),
       ),
-    );
+    ));
   }
 }
 
