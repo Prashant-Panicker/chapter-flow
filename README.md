@@ -17,13 +17,32 @@ OpenAI-compatible APIs, called directly from your device with your own API key.
 
 ## Install
 
-Download the APK from the latest **Build APK** workflow run (artifact
-`chapterflow-release-apk`), or build it yourself:
+Download `chapterflow-release-apk` from a signed **Build Android APK** run on
+`main`. For local development, use Flutter 3.44.8 and Java 17:
 
 ```bash
-flutter pub get
+flutter pub get --enforce-lockfile
 flutter run
 ```
+
+CI runs analysis, tests, coverage and an unsigned Android build on pull
+requests and pushes to `main`. A maintainer can dispatch **Build Android APK**
+from `main` with **signed_release** enabled. Configure these repository secrets
+with the same release key for every upload:
+
+- `CHAPTERFLOW_RELEASE_KEYSTORE_BASE64`
+- `CHAPTERFLOW_RELEASE_STORE_PASSWORD`
+- `CHAPTERFLOW_RELEASE_KEY_ALIAS`
+- `CHAPTERFLOW_RELEASE_KEY_PASSWORD`
+
+Set `CHAPTERFLOW_RELEASE_SIGNER_SHA256` as a repository variable containing the
+release certificate's SHA-256 digest without separators. CI verifies that
+fingerprint and the APK version code before upload.
+
+Older CI APKs were signed with different debug keys. If Android rejects an
+in-place update, keep the existing installation until you have preserved any
+local library data you need. An uninstall can erase chapters, glossary and
+reading positions.
 
 There is no `ios/` folder. To try it on iOS, generate one first:
 
@@ -42,8 +61,8 @@ flutter create --org com.example --project-name chapterflow --platforms=ios .
    headless WebView while you read. Tap **Next** to open the prepared chapter
    or join its in-progress translation. If prefetch fails, normal navigation
    and translation still work. No further chapter is prefetched until you
-   actually open the next one. Turning Auto off cancels prefetch; leaving the
-   reader or backgrounding the app also stops it.
+   actually open the next one. Turning Auto off or leaving the reader stops prefetch. Background prefetch
+   continues while Android keeps the processing service available.
 
 ## Reading
 
@@ -60,8 +79,9 @@ show **Resume in Browser** (open Reader there to continue). Checkpoints are
 reused only when source text, translation style, and chunking version match.
 Old unversioned checkpoints restart safely; older translations remain readable
 offline, but Live Reader regenerates output whose style was not recorded.
-Live Reader replaces a cached translation when its source or selected
-full/gist style changes. The library keeps the most recently saved style per URL.
+A changed source or translation style starts a separate draft. The previous
+completed text stays in the library until the new translation succeeds. The
+library keeps one completed style per chapter URL.
 
 Glossary preparation has a 20-second deadline and falls back visibly to saved
 terms on failure. Translation requests and chapters also have deadlines; use
@@ -87,6 +107,7 @@ and offers existing glossary, rebuild chapter glossary (preserves locked
 terms), or ignore saved glossary. Old text is replaced only after success.
 Manage glossary edits, adds, locks, removes or resets novel mappings; partial
 and unread prefetched translations are marked stale when the glossary changes.
+Glossary rebuilds and replacement chapters recover together after an interruption.
 Previously read completed chapters remain available.
 
 ## Audiobook mode (Android)
