@@ -5,6 +5,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'js_result.dart';
+import 'web_navigation.dart';
 
 class TocEntry {
   const TocEntry(this.url, this.original, {this.english});
@@ -13,7 +14,8 @@ class TocEntry {
   final String? english;
   String get title => english ?? original;
   TocEntry withTitle(String value) => TocEntry(url, original, english: value);
-  Map<String, dynamic> toJson() => {'url': url, 'original': original, 'english': english};
+  Map<String, dynamic> toJson() =>
+      {'url': url, 'original': original, 'english': english};
 }
 
 class TocPage {
@@ -25,46 +27,54 @@ class TocPage {
   TocPage withEntries(List<TocEntry> value) => TocPage(url, value, pages);
 
   Map<String, dynamic> toJson() => {
-    'url': url, 'entries': entries.map((e) => e.toJson()).toList(), 'pages': pages,
-  };
+        'url': url,
+        'entries': entries.map((e) => e.toJson()).toList(),
+        'pages': pages,
+      };
 
-  static String? safeLink(String base, Object? value) {
-    if (value is! String) return null;
-    final origin = Uri.tryParse(base);
-    final parsed = Uri.tryParse(value);
-    if (parsed == null) return null;
-    final uri = origin?.resolveUri(parsed);
-    if (origin == null || uri == null || !['https', 'http'].contains(uri.scheme) ||
-        origin.scheme != uri.scheme || origin.host != uri.host || origin.port != uri.port ||
-        uri.userInfo.isNotEmpty || uri.host.isEmpty) {
-      return null;
-    }
-    return uri.removeFragment().toString();
-  }
+  static String? safeLink(String base, Object? value) => webLink(base, value);
 
   static TocPage parse(String url, Map<String, dynamic> data) {
     final entries = <TocEntry>[];
     final seen = <String>{};
     final rawEntries = data['entries'];
-    for (final item in (rawEntries is List ? rawEntries.take(5000) : const [])) {
+    for (final item
+        in (rawEntries is List ? rawEntries.take(5000) : const [])) {
       if (item is! Map) continue;
       final link = safeLink(url, item['url']);
       final original = item['original'];
-      if (link == null || link == url || original is! String ||
-          original.trim().isEmpty || original.length > 240 || !seen.add(link)) {
+      if (link == null ||
+          isRequestedDocument(url, link) ||
+          original is! String ||
+          original.trim().isEmpty ||
+          original.length > 240 ||
+          !seen.add(link)) {
         continue;
       }
       final english = item['english'];
       entries.add(TocEntry(link, original.trim(),
-          english: english is String && english.trim().isNotEmpty && english.length <= 240
-              ? english : null));
+          english: english is String &&
+                  english.trim().isNotEmpty &&
+                  english.length <= 240
+              ? english
+              : null));
     }
     final pages = <String, String>{};
     final rawPages = data['pages'];
     if (rawPages is Map) {
+      final seenPages = <String>{};
       for (final e in rawPages.entries) {
+        final label = e.key;
         final link = safeLink(url, e.value);
-        if (e.key is String && link != null && link != url) pages[e.key as String] = link;
+        if (label is String &&
+            label.trim().isNotEmpty &&
+            label.length <= 40 &&
+            link != null &&
+            !isRequestedDocument(url, link) &&
+            seenPages.add(link)) {
+          pages[label] = link;
+          if (pages.length >= 200) break;
+        }
       }
     }
     return TocPage(url, entries, pages);
@@ -73,28 +83,85 @@ class TocPage {
 
 /// Bounded page cache; original links are parsed again when restored.
 class TocCache {
-  static const _index = 'toc_cache_pages_v1';
-  static String _key(String url) => 'toc_v1_${base64Url.encode(utf8.encode(url))}';
+  static const _key = 'toc_cache_v2';
+  static const _legacyIndex = 'toc_cache_pages_v1';
+  static const _legacyPrefix = 'toc_v1_';
+  static const _byteLimit = 2 * 1024 * 1024;
+  static const _maxAge = Duration(days: 7);
+  static Future<void> _writes = Future.value();
 
-  static Future<TocPage?> read(String url) async {
+  static Map<String, dynamic> _decode(String? raw) {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_key(url));
-      if (raw == null) return null;
-      final page = TocPage.parse(url, Map<String, dynamic>.from(jsonDecode(raw) as Map));
-      return page.entries.isEmpty ? null : page;
-    } catch (_) { return null; }
+      if (raw != null) return Map<String, dynamic>.from(jsonDecode(raw) as Map);
+    } catch (_) {
+      // Treat an invalid cache as empty.
+    }
+    return {};
   }
 
-  static Future<void> write(TocPage page) async {
+  static Future<TocPage?> read(String url, {bool allowExpired = false}) async {
+    if (webDocument(url) == null) return null;
     final prefs = await SharedPreferences.getInstance();
-    final keys = prefs.getStringList(_index) ?? <String>[];
-    final key = _key(page.url);
-    keys.remove(key);
-    keys.add(key);
-    await prefs.setString(key, jsonEncode(page.toJson()));
-    while (keys.length > 30) { await prefs.remove(keys.removeAt(0)); }
-    await prefs.setStringList(_index, keys);
+    final current = prefs.getString(_key);
+    final entry = _decode(current)[url];
+    Map<String, dynamic> data;
+    if (entry case {'savedAt': final int savedAt, 'page': final Map page}) {
+      final age = DateTime.now()
+          .difference(DateTime.fromMillisecondsSinceEpoch(savedAt));
+      if (age > _maxAge && !allowExpired) return null;
+      data = Map<String, dynamic>.from(page);
+    } else if (current == null) {
+      data = _decode(prefs
+          .getString('$_legacyPrefix${base64Url.encode(utf8.encode(url))}'));
+    } else {
+      return null;
+    }
+    final page = TocPage.parse(url, data);
+    return page.entries.isEmpty ? null : page;
+  }
+
+  static Future<void> write(TocPage page) {
+    final write = _writes.then((_) async {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString(_key);
+      final pages = _decode(saved);
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (saved == null) {
+        for (final key in prefs.getStringList(_legacyIndex) ?? <String>[]) {
+          final legacy = _decode(prefs.getString(key));
+          final url = legacy['url'];
+          if (url is String && webDocument(url) != null) {
+            pages[url] = {'savedAt': now, 'page': legacy};
+          }
+        }
+      }
+      pages.remove(page.url);
+      pages[page.url] = {'savedAt': now, 'page': page.toJson()};
+      pages.removeWhere((_, value) =>
+          value is! Map ||
+          value['savedAt'] is! int ||
+          now - (value['savedAt'] as int) > _maxAge.inMilliseconds);
+      while (pages.length > 30) {
+        pages.remove(pages.keys.first);
+      }
+      var raw = jsonEncode(pages);
+      while (utf8.encode(raw).length > _byteLimit && pages.isNotEmpty) {
+        pages.remove(pages.keys.first);
+        raw = jsonEncode(pages);
+      }
+      if (!await prefs.setString(_key, raw)) {
+        throw StateError('Could not cache contents');
+      }
+      if (saved == null) {
+        for (final key in prefs.getKeys()) {
+          if (key == _legacyIndex || key.startsWith(_legacyPrefix)) {
+            await prefs.remove(key);
+          }
+        }
+      }
+    });
+    _writes = write.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return write;
   }
 }
 
@@ -103,7 +170,7 @@ class TocCache {
 const tocExtractionJs = r'''
 (function() {
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
-  const entries = [], pages = {};
+  const entries = [], pages = Object.create(null);
   const seen = new Set();
   const roots = Array.from(document.querySelectorAll(
     '#list, #chapterlist, #chapter-list, #chapters, .chapter-list, .chapterlist, .chapters, .list-chapter, .listmain, #catalog, .catalog, .toc-list, #toc'));
@@ -124,60 +191,103 @@ const tocExtractionJs = r'''
       }
       continue;
     }
+    if (entries.length >= 5000) continue;
     if (/^(?:home|index|contents|toc|next|previous|prev|目录|目錄|下一章|上一章|返回|\d+)$/i.test(title)) continue;
     const inside = roots.some(r => r.contains(a));
     if (!chapterLabel.test(title) && !chapterPath.test(url.pathname) && !inside) continue;
     if (seen.has(url.href)) continue;
     seen.add(url.href);
     entries.push({url: url.href, original: title});
-    if (entries.length >= 5000) break;
   }
-  return JSON.stringify({entries, pages});
+  return JSON.stringify({url: location.href, entries, pages});
 })()
 ''';
 
 class TocLoader {
-  bool _cancelled = false;
-  HeadlessInAppWebView? _web;
+  final _cancelled = Completer<void>();
+
   void cancel() {
-    _cancelled = true;
+    if (!_cancelled.isCompleted) _cancelled.complete();
   }
 
   Future<TocPage> load(String url) async {
+    if (webDocument(url) == null) {
+      throw ArgumentError('Invalid contents address');
+    }
+    if (_cancelled.isCompleted) throw StateError('Contents load cancelled');
     final created = Completer<InAppWebViewController>();
+    var failed = false;
     final web = HeadlessInAppWebView(
       initialUrlRequest: URLRequest(url: WebUri(url)),
       initialSettings: InAppWebViewSettings(
-        javaScriptEnabled: true, javaScriptCanOpenWindowsAutomatically: false,
-        cacheEnabled: true, domStorageEnabled: true, thirdPartyCookiesEnabled: true,
-        mediaPlaybackRequiresUserGesture: true, allowFileAccessFromFileURLs: false,
-        allowUniversalAccessFromFileURLs: false, geolocationEnabled: false,
+        javaScriptEnabled: true,
+        javaScriptCanOpenWindowsAutomatically: false,
+        cacheEnabled: true,
+        domStorageEnabled: true,
+        thirdPartyCookiesEnabled: false,
+        mixedContentMode: MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
+        useShouldOverrideUrlLoading: true,
+        mediaPlaybackRequiresUserGesture: true,
+        allowFileAccess: false,
+        javaScriptBridgeEnabled: false,
+        allowFileAccessFromFileURLs: false,
+        allowUniversalAccessFromFileURLs: false,
+        geolocationEnabled: false,
       ),
-      onWebViewCreated: (controller) { if (!created.isCompleted) created.complete(controller); },
-    );
-    _web = web;
-    try {
-      await web.run().timeout(const Duration(seconds: 10));
-      final controller = await created.future.timeout(const Duration(seconds: 10));
-      String? previous;
-      for (var i = 0; i < 60 && !_cancelled; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 400));
-        if (_cancelled) break;
-        final actual = (await controller.getUrl())?.toString();
-        if (actual == null || TocPage.safeLink(url, actual) == null ||
-            (await controller.getProgress() ?? 0) < 100) {
-          continue;
+      shouldOverrideUrlLoading: (_, navigation) async {
+        if (navigation.isForMainFrame == true &&
+            !isRequestedDocument(url, navigation.request.url?.toString())) {
+          failed = true;
+          return NavigationActionPolicy.CANCEL;
         }
-        final data = parseExtractResult(await controller.evaluateJavascript(source: tocExtractionJs));
-        final page = TocPage.parse(url, data);
-        final signature = jsonEncode(page.entries.map((e) => e.url).toList());
-        if (page.entries.isNotEmpty && signature == previous) return page;
-        previous = signature;
-      }
-      throw StateError('Could not extract contents');
+        return NavigationActionPolicy.ALLOW;
+      },
+      onReceivedHttpError: (_, request, __) {
+        if (request.isForMainFrame == true) failed = true;
+      },
+      onWebViewCreated: (controller) {
+        if (!created.isCompleted) created.complete(controller);
+      },
+    );
+    try {
+      return await Future.any([
+        () async {
+          await web.run().timeout(const Duration(seconds: 10));
+          final controller =
+              await created.future.timeout(const Duration(seconds: 10));
+          String? previous;
+          while (!_cancelled.isCompleted && !failed) {
+            await Future<void>.delayed(const Duration(milliseconds: 400));
+            if (_cancelled.isCompleted || failed) break;
+            final actual = (await controller.getUrl())?.toString();
+            if (!isRequestedDocument(url, actual) ||
+                (await controller.getProgress() ?? 0) < 100) {
+              continue;
+            }
+            final data = parseExtractResult(
+              await controller.evaluateJavascript(source: tocExtractionJs),
+            );
+            if (_cancelled.isCompleted ||
+                failed ||
+                !isRequestedDocument(
+                    url, (await controller.getUrl())?.toString()) ||
+                !isRequestedDocument(url, data['url'])) {
+              break;
+            }
+            final page = TocPage.parse(url, data);
+            final signature = page.entries.map((entry) => entry.url).join('\n');
+            if (page.entries.isNotEmpty && signature == previous) return page;
+            previous = signature;
+          }
+          throw StateError('Could not extract contents');
+        }()
+            .timeout(const Duration(seconds: 35)),
+        _cancelled.future
+            .then<TocPage>((_) => throw StateError('Contents load cancelled')),
+      ]);
     } finally {
-      if (identical(_web, web)) _web = null;
-      await web.dispose();
+      cancel();
+      await web.dispose().timeout(const Duration(seconds: 5), onTimeout: () {});
     }
   }
 }

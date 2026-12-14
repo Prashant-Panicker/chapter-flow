@@ -23,7 +23,7 @@ void main() {
       RequestOptions? request;
       final output = 'He arrived.\n\nAdd to Bookmarks\n\nShe said add to bookmarks and smiled.';
       final response = jsonEncode({'choices': [{'delta': {'content': output}, 'finish_reason': 'stop'}]});
-      final engine = _engine('data: $response\ndata: [DONE]\n',
+      final engine = _engine('data: $response\n\ndata: [DONE]\n\n',
         mode: mode, onRequest: (value) => request = value);
       final result = await engine.translateChunk(source,
         terms: const [], interfaceLabels: const [label], continuity: '',
@@ -53,32 +53,43 @@ void main() {
 
   test('user-locked glossary entries override conflicting bindings', () {
     final engine = _engine('');
-    const corrected = GlossaryEntry(source: '张三', english: 'Zhang San',
-      style: GlossaryStyle.transliteration, type: 'character', locked: true);
-    const corrupt = GlossaryEntry(source: '张三', english: 'Li Si',
-      style: GlossaryStyle.english, type: 'character');
-    expect(engine.relevantTerms('张三 walked away', [corrupt, corrected]), [corrected]);
+    const corrected = GlossaryEntry(
+        source: '张三',
+        english: 'Zhang San',
+        style: GlossaryStyle.transliteration,
+        type: 'character',
+        locked: true);
+    const corrupt = GlossaryEntry(
+        source: '张三',
+        english: 'Li Si',
+        style: GlossaryStyle.english,
+        type: 'character');
+    expect(engine.relevantTerms('张三 walked away', [corrupt, corrected]),
+        [corrected]);
   });
 
   test('Rapid Read uses a dedicated condensed prompt', () async {
     RequestOptions? request;
     final engine = _engine(
-      'data: {"choices":[{"delta":{"content":"Concise narrative"},"finish_reason":"stop"}]}\n'
-      'data: [DONE]\n',
+      'data: {"choices":[{"delta":{"content":"Concise narrative"},"finish_reason":"stop"}]}\n\n'
+      'data: [DONE]\n\n',
       mode: TranslationMode.rapid,
       onRequest: (value) => request = value,
     );
-    await engine.translateChunk('source', terms: const [], continuity: '',
-      shouldCancel: () => false, onStreamProgress: (_) {});
+    await engine.translateChunk('source',
+        terms: const [],
+        continuity: '',
+        shouldCancel: () => false,
+        onStreamProgress: (_) {});
     final messages = (request!.data as Map)['messages'] as List;
     expect((messages.first as Map)['content'], contains('25–30%'));
   });
 
   test('accepts a normally completed translation stream', () async {
     final engine = _engine(
-      'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}\n'
-      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n'
-      'data: [DONE]\n',
+      'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}\n\n'
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+      'data: [DONE]\n\n',
     );
 
     final result = await engine.translateChunk(
@@ -94,7 +105,7 @@ void main() {
 
   test('rejects a stream that ends without a completion signal', () async {
     final engine = _engine(
-      'data: {"choices":[{"delta":{"content":"Partial"},"finish_reason":null}]}\n',
+      'data: {"choices":[{"delta":{"content":"Partial"},"finish_reason":null}]}\n\n',
     );
 
     await expectLater(
@@ -109,10 +120,35 @@ void main() {
     );
   });
 
+  test('a DONE event cannot certify partial output', () async {
+    final engine = _engine(
+      'data: {"choices":[{"delta":{"content":"Partial"},"finish_reason":null}]}\n\n'
+      'data: [DONE]\n\n',
+    );
+    await expectLater(
+      engine.translateChunk('source', terms: const [], continuity: '',
+        shouldCancel: () => false, onStreamProgress: (_) {}),
+      throwsA(isA<StateError>()),
+    );
+  });
+
+  test('assembles one multiline SSE event before decoding', () async {
+    final engine = _engine(
+      ': keepalive\r\n\r\n'
+      'data: {"choices":[\r\n'
+      'data: {"index":0,"delta":{"content":"Complete"},"finish_reason":"stop"}]}\r\n\r\n',
+    );
+    expect(
+      await engine.translateChunk('source', terms: const [], continuity: '',
+        shouldCancel: () => false, onStreamProgress: (_) {}),
+      'Complete',
+    );
+  });
+
   test('rejects output truncated by the provider token limit', () async {
     final engine = _engine(
-      'data: {"choices":[{"delta":{"content":"Partial"},"finish_reason":null}]}\n'
-      'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n',
+      'data: {"choices":[{"delta":{"content":"Partial"},"finish_reason":null}]}\n\n'
+      'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
     );
 
     await expectLater(
@@ -129,9 +165,9 @@ void main() {
 
   test('accepts SSE without a space and ignores usage-only events', () async {
     final engine = _engine(
-      'data:{"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]}\n'
-      'data:{"choices":[],"usage":{"completion_tokens":1}}\n'
-      'data:[DONE]\n',
+      'data:{"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]}\n\n'
+      'data:{"choices":[],"usage":{"completion_tokens":1}}\n\n'
+      'data:[DONE]\n\n',
     );
     expect(
         await engine.translateChunk(
@@ -146,8 +182,9 @@ void main() {
 
   test('batches rapid deltas without losing the final output', () async {
     final engine = _engine(
-      '${'data:{"choices":[{"delta":{"content":"x"}}]}\n' * 1000}'
-      'data:[DONE]\n',
+      '${'data:{"choices":[{"delta":{"content":"x"}}]}\n\n' * 1000}'
+      'data:{"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+      'data:[DONE]\n\n',
     );
     final updates = <String>[];
     final result = await engine.translateChunk(
@@ -173,8 +210,9 @@ void main() {
   });
 }
 
-TranslationEngine _engine(String body, {TranslationMode mode = TranslationMode.full,
-  void Function(RequestOptions)? onRequest}) {
+TranslationEngine _engine(String body,
+    {TranslationMode mode = TranslationMode.full,
+    void Function(RequestOptions)? onRequest}) {
   final dio = Dio(BaseOptions(baseUrl: 'https://test.invalid'))
     ..httpClientAdapter = _StreamAdapter(body, onRequest: onRequest);
   return TranslationEngine(

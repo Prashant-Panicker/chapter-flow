@@ -2,6 +2,7 @@ import 'package:chapterflow/models/chapter.dart';
 import 'package:chapterflow/services/storage_service.dart';
 import 'package:chapterflow/services/toc_service.dart';
 import 'package:chapterflow/services/translation_service.dart';
+import 'package:chapterflow/services/web_navigation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -45,6 +46,32 @@ void main() {
     expect(cached?.entries.first.title, 'Chapter 1: Beginning');
     expect(cached?.entries.first.url, page.entries.first.url);
     expect(cached?.entries.last.title, '第二章');
+  });
+
+  test('concurrent TOC writes share one bounded snapshot', () async {
+    SharedPreferences.setMockInitialValues({});
+    final pages = List.generate(32, (index) {
+      final url = 'https://test.invalid/contents?page=$index';
+      return TocPage(url, [TocEntry('https://test.invalid/chapter/$index', 'Title')], {});
+    });
+    await Future.wait(pages.map(TocCache.write));
+    expect(await TocCache.read(pages[0].url), isNull);
+    expect(await TocCache.read(pages[1].url), isNull);
+    for (final page in pages.skip(2)) {
+      expect((await TocCache.read(page.url))?.entries.single.url, page.entries.single.url);
+    }
+  });
+
+  test('reader accepts only the requested chapter after navigation', () {
+    const expected = 'https://novel.invalid/book/chapter/5?language=en';
+    expect(isRequestedDocument(expected, 'https://novel.invalid/book/chapter/5/?language=en'), isTrue);
+    expect(isRequestedDocument(expected, 'https://novel.invalid/sign-in'), isFalse);
+    expect(isRequestedDocument(expected, 'https://novel.invalid/book/chapter/6?language=en'), isFalse);
+    expect(webLink(expected, 'https://other.invalid/book/chapter/5'), isNull);
+    expect(webDocument('file:///test.html'), isNull);
+    expect(webDocument('https://reader@novel.invalid/book/chapter/5'), isNull);
+    expect(canExtractPage({'responseStatus': 404}), isFalse);
+    expect(canExtractPage({'accountPage': true}), isFalse);
   });
 
   test('batch title responses reject unknown, duplicate and invalid IDs', () {

@@ -82,11 +82,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
       for (final chapter in pending) {
         if (!mounted || rootTabIndex.value != 1) return;
         if (_needsTranslation(chapter.bookTitle, chapter.bookTitleEnglish)) {
-          final english = await translator.translateTitle(chapter.bookTitle);
+          final english = await translator.translateTitle(chapter.bookTitle, scope: chapter.seriesKey);
           if (english.isNotEmpty) {
             await StorageService.instance.setSeriesEnglishTitle(
               chapter.seriesKey,
               english,
+              sourceTitle: chapter.bookTitle,
             );
             changed = true;
           }
@@ -95,11 +96,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
           chapter.chapterTitle,
           chapter.chapterTitleEnglish,
         )) {
-          final english = await translator.translateTitle(chapter.chapterTitle);
+          final english = await translator.translateTitle(chapter.chapterTitle, scope: chapter.seriesKey);
           if (english.isNotEmpty) {
             await StorageService.instance.setChapterEnglishTitle(
               chapter.id,
               english,
+              sourceTitle: chapter.chapterTitle,
             );
             changed = true;
           }

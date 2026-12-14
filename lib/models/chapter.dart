@@ -1,5 +1,7 @@
 import 'package:hive_ce/hive.dart';
 
+import '../services/web_navigation.dart';
+
 /// A single saved chapter: raw source text + English translation,
 /// plus enough link/context info to resume reading and keep navigating.
 class Chapter {
@@ -47,6 +49,7 @@ class Chapter {
   /// Older saved translations have unknown mode; unversioned checkpoints restart.
   final String translationMode;
   final int checkpointVersion;
+  final int glossaryRevision;
   static const int currentCheckpointVersion = 1;
 
   Chapter({
@@ -70,11 +73,14 @@ class Chapter {
     this.checkpointParts,
     this.translationMode = 'full',
     this.checkpointVersion = 0,
+    this.glossaryRevision = 0,
   });
 
   /// True when [translatedText] is a finished translation, not a checkpoint.
   bool get isFullyTranslated =>
       translatedText.isNotEmpty && completedSourceChunks == 0;
+
+  bool get hasBeenRead => lastReadAt.millisecondsSinceEpoch != 0;
 
   bool canReuseTranslation(String source, String mode) =>
       rawText == source &&
@@ -85,23 +91,48 @@ class Chapter {
               completedSourceChunks > 0 &&
               checkpointParts?.length == completedSourceChunks));
 
-  /// A novel is identified by its source-language title plus the site it is
-  /// hosted on, so the same novel on two sites stays two library entries.
-  static String seriesKeyFor(
-    String sourceDomain,
-    String bookTitle, {
-    String? fallbackUrl,
-  }) {
-    final host = sourceDomain.trim().toLowerCase();
-    final title = bookTitle.trim().toLowerCase();
-    if ((title.isEmpty || title == host) && fallbackUrl != null) {
-      return '$host::unknown::$fallbackUrl';
+  static String seriesKeyFor(String chapterUrl, {String? tocUrl}) {
+    final chapter = webDocument(chapterUrl);
+    if (chapter == null) return chapterUrl;
+    final toc = webLink(chapterUrl, tocUrl);
+    if (toc != null && !isRequestedDocument(chapterUrl, toc)) {
+      final uri = Uri.parse(toc);
+      return 'toc:${uri.replace(path: _withoutTrailingSlash(uri.path))}';
     }
-    return '$host::$title';
+
+    // Use recognizable chapter suffixes only. Ambiguous URLs are kept apart.
+    final parts = chapter.pathSegments.where((part) => part.isNotEmpty).toList();
+    final numericChapter = RegExp(r'^\d+(?:\.\d+)?(?:\.(?:html?|aspx?))?$', caseSensitive: false);
+    final labelledChapter = RegExp(r'^(?:chapter|ch|episode)[-_]?\d+(?:\.\d+)?(?:\.(?:html?|aspx?))?$', caseSensitive: false);
+    if (!chapter.hasQuery && parts.length >= 2) {
+      final name = parts.last;
+      if (labelledChapter.hasMatch(name) || numericChapter.hasMatch(name)) {
+        parts.removeLast();
+        if (parts.isNotEmpty && const {'chapter', 'chapters', 'read', 'episode'}
+            .contains(parts.last.toLowerCase())) {
+          parts.removeLast();
+        }
+        if (parts.isNotEmpty) {
+          return 'path:${chapter.removeFragment().replace(pathSegments: parts)}';
+        }
+      }
+    }
+    return 'chapter:${chapter.removeFragment()}';
   }
 
-  String get seriesKey =>
-      seriesKeyFor(sourceDomain, bookTitle, fallbackUrl: tocUrl ?? url);
+  static String _withoutTrailingSlash(String path) =>
+      path.endsWith('/') ? path.substring(0, path.length - 1) : path;
+
+  String get seriesKey => seriesKeyFor(url, tocUrl: tocUrl);
+
+  /// The old title-based identity is retained solely to migrate saved terms.
+  String get legacySeriesKey {
+    final host = sourceDomain.trim().toLowerCase();
+    final title = bookTitle.trim().toLowerCase();
+    return title.isEmpty || title == host
+        ? '$host::unknown::${tocUrl ?? url}'
+        : '$host::$title';
+  }
 
   /// Best available English-ish name for the novel.
   String get displayBookTitle {
@@ -138,6 +169,7 @@ class Chapter {
     List<String>? checkpointParts,
     String? translationMode,
     int? checkpointVersion,
+    int? glossaryRevision,
   }) {
     final chunks = completedSourceChunks ?? this.completedSourceChunks;
     return Chapter(
@@ -163,6 +195,7 @@ class Chapter {
           chunks > 0 ? (checkpointParts ?? this.checkpointParts) : null,
       translationMode: translationMode ?? this.translationMode,
       checkpointVersion: checkpointVersion ?? this.checkpointVersion,
+      glossaryRevision: glossaryRevision ?? this.glossaryRevision,
     );
   }
 }
@@ -201,13 +234,14 @@ class ChapterAdapter extends TypeAdapter<Chapter> {
       checkpointParts: (fields[17] as List?)?.cast<String>(),
       translationMode: fields[18] as String? ?? 'legacy',
       checkpointVersion: fields[19] as int? ?? 0,
+      glossaryRevision: fields[20] as int? ?? 0,
     );
   }
 
   @override
   void write(BinaryWriter writer, Chapter obj) {
     writer
-      ..writeByte(20)
+      ..writeByte(21)
       ..writeByte(0)
       ..write(obj.id)
       ..writeByte(1)
@@ -247,6 +281,8 @@ class ChapterAdapter extends TypeAdapter<Chapter> {
       ..writeByte(18)
       ..write(obj.translationMode)
       ..writeByte(19)
-      ..write(obj.checkpointVersion);
+      ..write(obj.checkpointVersion)
+      ..writeByte(20)
+      ..write(obj.glossaryRevision);
   }
 }

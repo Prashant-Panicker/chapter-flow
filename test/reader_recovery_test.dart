@@ -70,6 +70,43 @@ void main() {
     messenger.setMockMethodCallHandler(channel, null);
   });
 
+  testWidgets('a stale native service callback cannot revoke newer leases',
+      (tester) async {
+    const channel = MethodChannel('chapterflow/test/session-lease');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final starts = <int>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'start') {
+        starts.add(call.arguments as int);
+        return true;
+      }
+      return null;
+    });
+    final processing = BackgroundProcessing.forTest(channel);
+    final first = Object();
+    final next = Object();
+    await processing.acquire(first);
+    await processing.release(first);
+    await processing.acquire(next);
+    expect(starts, hasLength(2));
+
+    Future<void> interrupt(int id) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall('interrupted', id)),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    await interrupt(starts.first);
+    expect(processing.isProtected, isTrue);
+    await interrupt(starts.last);
+    expect(processing.isProtected, isFalse);
+    await processing.release(next);
+    messenger.setMockMethodCallHandler(channel, null);
+  });
+
   testWidgets('protected translation and next prefetch continue with no visible reader frames',
       (tester) async {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -360,7 +397,7 @@ class _Translator extends TranslationService {
   ) translate;
 
   @override
-  Future<String> translateTitle(String title) async => title;
+  Future<String> translateTitle(String title, {String? scope}) async => title;
 
   @override
   Future<List<GlossaryEntry>> extractGlossary({

@@ -48,6 +48,24 @@ void main() {
     expect(a.seriesKey, isNot(b.seriesKey));
   });
 
+  test('canonical contents separate books with identical display titles', () {
+    final first = Chapter.seriesKeyFor(
+      'https://test.invalid/books/first/chapter/3',
+      tocUrl: 'https://test.invalid/books/first/contents',
+    );
+    final other = Chapter.seriesKeyFor(
+      'https://test.invalid/books/second/chapter/3',
+      tocUrl: 'https://test.invalid/books/second/contents',
+    );
+    expect(first, isNot(other));
+    expect(first, Chapter.seriesKeyFor(
+      'https://test.invalid/books/first/chapter/4',
+      tocUrl: 'https://test.invalid/books/first/contents/',
+    ));
+    expect(Chapter.seriesKeyFor('https://test.invalid/books/first/chapter/3'),
+      Chapter.seriesKeyFor('https://test.invalid/books/first/chapter/4'));
+  });
+
   test('new cache metadata survives a Hive disk round trip', () async {
     final directory =
         await Directory.systemTemp.createTemp('chapterflow-test-');

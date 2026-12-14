@@ -39,9 +39,9 @@ class GlossaryEntry {
   /// Parses one model-produced entry, returning null for anything malformed.
   /// Extraction is best-effort, so bad rows are dropped rather than fatal.
   static GlossaryEntry? tryParse(Object? raw) {
-    if (raw is! Map) return null;
-    final source = (raw['source'] as Object?)?.toString().trim() ?? '';
-    final english = (raw['english'] as Object?)?.toString().trim() ?? '';
+    if (raw is! Map || raw['source'] is! String || raw['english'] is! String) return null;
+    final source = (raw['source'] as String).trim();
+    final english = (raw['english'] as String).trim();
     final styleText =
         (raw['style'] as Object?)?.toString().trim().toLowerCase() ?? '';
     final type = (raw['type'] as Object?)?.toString().trim() ?? '';

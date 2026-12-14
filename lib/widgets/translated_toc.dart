@@ -12,15 +12,27 @@ class TocSelection {
   final bool originalPage;
 }
 
-Future<TocSelection?> showTranslatedToc(BuildContext context, {
-  required String tocUrl, required String currentUrl, required String book,
-}) => showModalBottomSheet<TocSelection>(
-  context: context, useSafeArea: true, isScrollControlled: true, showDragHandle: true,
-  builder: (_) => _TocSheet(tocUrl: tocUrl, currentUrl: currentUrl, book: book),
-);
+Future<TocSelection?> showTranslatedToc(
+  BuildContext context, {
+  required String tocUrl,
+  required String currentUrl,
+  required String book,
+}) =>
+    showModalBottomSheet<TocSelection>(
+      context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) => Padding(
+        padding:
+            EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        child: _TocSheet(tocUrl: tocUrl, currentUrl: currentUrl, book: book),
+      ),
+    );
 
 class _TocSheet extends StatefulWidget {
-  const _TocSheet({required this.tocUrl, required this.currentUrl, required this.book});
+  const _TocSheet(
+      {required this.tocUrl, required this.currentUrl, required this.book});
   final String tocUrl;
   final String currentUrl;
   final String book;
@@ -40,6 +52,8 @@ class _TocSheetState extends State<_TocSheet> {
   String _search = '';
   String? _error;
   static const _rowHeight = 64.0;
+  TocPage? _indexedPage;
+  final _searchIndex = <String, String>{};
 
   @override
   void initState() {
@@ -55,13 +69,23 @@ class _TocSheetState extends State<_TocSheet> {
     super.dispose();
   }
 
-  String get _current => Uri.tryParse(widget.currentUrl)?.removeFragment().toString() ?? widget.currentUrl;
+  String get _current =>
+      Uri.tryParse(widget.currentUrl)?.removeFragment().toString() ??
+      widget.currentUrl;
 
   List<TocEntry> get _visible {
     final q = _search.trim().toLowerCase();
     final source = _page?.entries ?? const <TocEntry>[];
-    final entries = source.where((e) =>
-      '${e.title} ${e.original}'.toLowerCase().contains(q)).toList();
+    if (!identical(_indexedPage, _page)) {
+      _indexedPage = _page;
+      _searchIndex
+        ..clear()
+        ..addEntries(source.map((entry) => MapEntry(
+          entry.url, '${entry.title} ${entry.original}'.toLowerCase(),
+        )));
+    }
+    final entries = q.isEmpty
+        ? source : source.where((entry) => _searchIndex[entry.url]!.contains(q)).toList();
     return _reverse ? entries.reversed.toList() : entries;
   }
 
@@ -70,30 +94,53 @@ class _TocSheetState extends State<_TocSheet> {
     _loader?.cancel();
     final loader = TocLoader();
     _loader = loader;
-    setState(() { _loading = true; _error = null; });
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
-      final cached = await TocCache.read(url);
-      var page = !refresh ? cached : null;
-      page ??= await loader.load(url);
+      final cached = await TocCache.read(url, allowExpired: true);
+      final freshCache = refresh ? null : await TocCache.read(url);
+      var page = freshCache;
+      var fetched = false;
+      if (page == null) {
+        try {
+          page = await loader.load(url);
+          fetched = true;
+        } catch (_) {
+          if (cached == null) rethrow;
+          page = cached;
+        }
+      }
       if (!mounted || !identical(_loader, loader)) return;
       // Keep cached titles only when both original title and URL match.
-      final prior = {for (final e in cached?.entries ?? const <TocEntry>[]) e.url: e};
+      final prior = {
+        for (final e in cached?.entries ?? const <TocEntry>[]) e.url: e
+      };
       page = page.withEntries(page.entries.map((e) {
         final old = prior[e.url];
         final saved = StorageService.instance.getChapter(e.url);
         final english = old?.original == e.original ? old?.english : null;
-        final savedTitle = saved?.chapterTitle == e.original ? saved?.chapterTitleEnglish : null;
+        final savedTitle = saved?.chapterTitle == e.original
+            ? saved?.chapterTitleEnglish
+            : null;
         final title = english ?? savedTitle;
         return title == null || title.isEmpty ? e : e.withTitle(title);
       }).toList());
-      setState(() { _page = page; _loading = false; });
-      await TocCache.write(page);
+      setState(() {
+        _page = page;
+        _loading = false;
+      });
+      if (fetched) await TocCache.write(page);
       if (!mounted || !identical(_loader, loader)) return;
       _jumpToCurrent();
       await _translateBatch(nearCurrent: true);
     } catch (_) {
       if (mounted && identical(_loader, loader)) {
-        setState(() { _loading = false; _error = 'Could not load contents.'; });
+        setState(() {
+          _loading = false;
+          _error = 'Could not load contents.';
+        });
       }
     }
   }
@@ -104,7 +151,8 @@ class _TocSheetState extends State<_TocSheet> {
       final i = _visible.indexWhere((e) => e.url == _current);
       if (i >= 0) {
         _scroll.jumpTo((i * _rowHeight - 2 * _rowHeight)
-          .clamp(0.0, _scroll.position.maxScrollExtent).toDouble());
+            .clamp(0.0, _scroll.position.maxScrollExtent)
+            .toDouble());
       } else {
         _scroll.jumpTo(0);
       }
@@ -114,18 +162,26 @@ class _TocSheetState extends State<_TocSheet> {
   Future<void> _translateBatch({bool nearCurrent = false}) async {
     final page = _page;
     if (page == null || _translating || _loading) return;
-    final visible = _visible;
+    final searchResults = _visible;
+    final visible = searchResults.any((entry) => entry.english == null)
+        ? searchResults
+        : page.entries;
     final currentIndex = visible.indexWhere((e) => e.url == _current);
     final anchor = nearCurrent && currentIndex >= 0
         ? (currentIndex - 2).clamp(0, visible.length).toInt()
-        : _scroll.hasClients ? (_scroll.offset / _rowHeight).floor() : 0;
+        : _scroll.hasClients
+            ? (_scroll.offset / _rowHeight).floor()
+            : 0;
     final ordered = <TocEntry>[
       ...visible.skip(anchor.clamp(0, visible.length).toInt()),
       ...visible.take(anchor.clamp(0, visible.length).toInt()),
     ];
     final batch = ordered.where((e) => e.english == null).take(30).toList();
     if (batch.isEmpty) return;
-    setState(() { _translating = true; _error = null; });
+    setState(() {
+      _translating = true;
+      _error = null;
+    });
     TranslationService? translator;
     try {
       final storage = StorageService.instance;
@@ -140,15 +196,21 @@ class _TocSheetState extends State<_TocSheet> {
       });
       if (!mounted || !identical(_page, page)) return;
       final byUrl = {for (final e in result.entries) batch[e.key].url: e.value};
-      final updated = page.withEntries(page.entries.map((e) =>
-        byUrl.containsKey(e.url) ? e.withTitle(byUrl[e.url]!) : e).toList());
+      final updated = page.withEntries(page.entries
+          .map((e) => byUrl.containsKey(e.url) ? e.withTitle(byUrl[e.url]!) : e)
+          .toList());
       setState(() {
         _page = updated;
-        if (result.length < batch.length) _error = 'Some titles were not translated. Retry.';
+        if (result.length < batch.length) {
+          _error = 'Some titles were not translated. Retry.';
+        }
       });
       await TocCache.write(updated);
     } catch (_) {
-      if (mounted) setState(() => _error = 'Title translation unavailable. Original links still work.');
+      if (mounted) {
+        setState(() => _error =
+            'Title translation unavailable. Original links still work.');
+      }
     } finally {
       translator?.dispose();
       if (identical(_translator, translator)) _translator = null;
@@ -161,61 +223,110 @@ class _TocSheetState extends State<_TocSheet> {
     final page = _page;
     final entries = _visible;
     final color = Theme.of(context).colorScheme;
-    return SizedBox(
-      height: MediaQuery.sizeOf(context).height * .83,
+    return FractionallySizedBox(
+      heightFactor: .88,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
         child: Column(children: [
           Row(children: [
-            Expanded(child: Text('Contents', style: Theme.of(context).textTheme.titleLarge)),
-            IconButton(tooltip: 'Reverse chapter order', icon: const Icon(Icons.swap_vert),
-              onPressed: () { setState(() => _reverse = !_reverse); _jumpToCurrent(); }),
-            IconButton(tooltip: 'Refresh contents', icon: const Icon(Icons.refresh),
-              onPressed: _loading || _translating ? null : () => _load(page?.url ?? widget.tocUrl, refresh: true)),
-            IconButton(tooltip: 'Close contents', icon: const Icon(Icons.close), onPressed: () => Navigator.pop(context)),
+            Expanded(
+                child: Text('Contents',
+                    style: Theme.of(context).textTheme.titleLarge)),
+            IconButton(
+                tooltip: 'Reverse chapter order',
+                icon: const Icon(Icons.swap_vert),
+                onPressed: () {
+                  setState(() => _reverse = !_reverse);
+                  _jumpToCurrent();
+                }),
+            IconButton(
+                tooltip: 'Refresh contents',
+                icon: const Icon(Icons.refresh),
+                onPressed: _loading || _translating
+                    ? null
+                    : () => _load(page?.url ?? widget.tocUrl, refresh: true)),
+            IconButton(
+                tooltip: 'Close contents',
+                icon: const Icon(Icons.close),
+                onPressed: () => Navigator.pop(context)),
           ]),
-          Align(alignment: Alignment.centerLeft,
-            child: Text(widget.book, maxLines: 1, overflow: TextOverflow.ellipsis)),
+          Align(
+              alignment: Alignment.centerLeft,
+              child: Text(widget.book,
+                  maxLines: 1, overflow: TextOverflow.ellipsis)),
           const SizedBox(height: 8),
-          TextField(decoration: const InputDecoration(hintText: 'Search chapter or title', prefixIcon: Icon(Icons.search)),
-            onChanged: (value) {
-              setState(() => _search = value);
-              if (_scroll.hasClients) _scroll.jumpTo(0);
-            }),
+          TextField(
+              decoration: const InputDecoration(
+                  hintText: 'Search this page', prefixIcon: Icon(Icons.search)),
+              onChanged: (value) {
+                setState(() => _search = value);
+                if (_scroll.hasClients) _scroll.jumpTo(0);
+              }),
           if (_loading || _translating) const LinearProgressIndicator(),
-          if (_error != null) Padding(padding: const EdgeInsets.all(6),
-            child: Text(_error!, style: TextStyle(color: color.error))),
-          Expanded(child: entries.isEmpty
-            ? Center(child: Text(_loading ? 'Loading contents…' : 'No chapters found'))
-            : ListView.builder(
-                controller: _scroll, itemExtent: _rowHeight, itemCount: entries.length,
-                itemBuilder: (context, index) {
-                  final e = entries[index];
-                  final selected = e.url == _current;
-                  final saved = StorageService.instance.getChapter(e.url)?.isFullyTranslated == true;
-                  return ListTile(
-                    dense: true, selected: selected,
-                    title: Text(e.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-                    subtitle: selected ? const Text('Current chapter') : null,
-                    trailing: Icon(selected ? Icons.play_arrow : saved ? Icons.check_circle_outline : Icons.chevron_right),
-                    onTap: () => Navigator.pop(context, TocSelection(e.url)),
-                  );
-                })),
+          if (_error != null)
+            Padding(
+                padding: const EdgeInsets.all(6),
+                child: Text(_error!, style: TextStyle(color: color.error))),
+          Expanded(
+              child: entries.isEmpty
+                  ? Center(
+                      child: Text(
+                          _loading ? 'Loading contents…' : 'No chapters found'))
+                  : ListView.builder(
+                      controller: _scroll,
+                      itemExtent: _rowHeight,
+                      itemCount: entries.length,
+                      itemBuilder: (context, index) {
+                        final e = entries[index];
+                        final selected = e.url == _current;
+                        final saved = StorageService.instance
+                                .getChapter(e.url)
+                                ?.isFullyTranslated ==
+                            true;
+                        return ListTile(
+                          dense: true,
+                          selected: selected,
+                          title: Text(e.title,
+                              maxLines: 2, overflow: TextOverflow.ellipsis),
+                          subtitle:
+                              selected ? const Text('Current chapter') : null,
+                          trailing: Icon(selected
+                              ? Icons.play_arrow
+                              : saved
+                                  ? Icons.check_circle_outline
+                                  : Icons.chevron_right),
+                          onTap: () =>
+                              Navigator.pop(context, TocSelection(e.url)),
+                        );
+                      })),
           if (page != null && page.pages.isNotEmpty)
-            SizedBox(height: 44, child: ListView(scrollDirection: Axis.horizontal, children: [
-              for (final entry in page.pages.entries)
-                Padding(padding: const EdgeInsets.only(right: 6), child: OutlinedButton(
-                  onPressed: _loading || _translating ? null : () => _load(entry.value),
-                  child: Text(entry.key))),
-            ])),
+            SizedBox(
+                height: 44,
+                child: ListView(scrollDirection: Axis.horizontal, children: [
+                  for (final entry in page.pages.entries)
+                    Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: OutlinedButton(
+                            onPressed: _loading || _translating
+                                ? null
+                                : () => _load(entry.value),
+                            child: Text(entry.key))),
+                ])),
           Row(children: [
-            Expanded(child: TextButton.icon(
-              onPressed: () => Navigator.pop(context, TocSelection(page?.url ?? widget.tocUrl, originalPage: true)),
-              icon: const Icon(Icons.open_in_browser), label: const Text('Original TOC'))),
-            if (entries.any((e) => e.english == null))
-              Expanded(child: FilledButton(
-                onPressed: _loading || _translating ? null : _translateBatch,
-                child: const Text('Translate more'))),
+            Expanded(
+                child: TextButton.icon(
+                    onPressed: () => Navigator.pop(
+                        context,
+                        TocSelection(page?.url ?? widget.tocUrl,
+                            originalPage: true)),
+                    icon: const Icon(Icons.open_in_browser),
+                    label: const Text('Original TOC'))),
+            if (page?.entries.any((e) => e.english == null) == true)
+              Expanded(
+                  child: FilledButton(
+                      onPressed:
+                          _loading || _translating ? null : _translateBatch,
+                      child: const Text('Translate more'))),
           ]),
         ]),
       ),
