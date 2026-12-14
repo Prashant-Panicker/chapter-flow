@@ -197,8 +197,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _loadPrefsAndMaybeTranslate() async {
     final enabled = await StorageService.instance.getContinuousEnabled();
     final fontSize = await StorageService.instance.getFontSize();
-    final gist = await StorageService.instance.getGistMode();
-    final mode = gist ? 'gist' : 'full';
+    final mode = (await StorageService.instance.getTranslationMode()).name;
     final stored = StorageService.instance.getChapter(_url);
     final cached =
         stored?.canReuseTranslation(_rawText, mode) == true ? stored : null;
@@ -257,11 +256,11 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
       return null;
     }
-    final gist = await StorageService.instance.getGistMode();
+    final mode = await StorageService.instance.getTranslationMode();
     return TranslationService(
       apiKey: key,
       provider: provider,
-      mode: gist ? TranslationMode.gist : TranslationMode.full,
+      mode: mode,
     );
   }
 
@@ -814,9 +813,8 @@ class _ReaderScreenState extends State<ReaderScreen>
           );
           final bookChanged = bookTitle != _sourceBookTitle;
           final savedChapter = StorageService.instance.getChapter(currentUrl);
-          final gist = await StorageService.instance.getGistMode();
+          final mode = (await StorageService.instance.getTranslationMode()).name;
           if (!mounted) return;
-          final mode = gist ? 'gist' : 'full';
           final reusableChapter =
               savedChapter?.canReuseTranslation(bodyText, mode) == true
                   ? savedChapter

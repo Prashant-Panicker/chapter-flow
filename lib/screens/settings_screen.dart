@@ -20,7 +20,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _hasKey = false;
   bool _saving = false;
   String _savedKey = '';
-  bool _gistMode = false;
+  TranslationMode _translationMode = TranslationMode.full;
   AiProvider _provider = AiProvider.kimi;
 
   @override
@@ -45,14 +45,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } catch (_) {
       key = null;
     }
-    final gist = await StorageService.instance.getGistMode();
+    final mode = await StorageService.instance.getTranslationMode();
     if (!mounted) return;
     setState(() {
       _provider = provider;
       _hasKey = key != null && key.isNotEmpty;
       _savedKey = key ?? '';
       _controller.text = key ?? '';
-      _gistMode = gist;
+      _translationMode = mode;
     });
   }
 
@@ -111,9 +111,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _setGistMode(bool value) async {
-    setState(() => _gistMode = value);
-    await StorageService.instance.setGistMode(value);
+  Future<void> _setTranslationMode(TranslationMode value) async {
+    setState(() => _translationMode = value);
+    await StorageService.instance.setTranslationMode(value);
   }
 
   Future<void> _clearWebViewData() async {
@@ -330,32 +330,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _sectionCard(
           title: 'Translation style',
           children: [
-            const Text(
-              'Condensed (gist) keeps events, dialogue, and context while '
-              'cutting filler. Live Reader reuses only translations in the '
-              'selected style. Existing offline copies remain readable until '
-              'replaced by a new translation.',
-              style: TextStyle(color: AppTheme.textSecondary, height: 1.4),
-            ),
-            const SizedBox(height: 8),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text(
-                'Condensed (gist) mode',
-                style: TextStyle(color: AppTheme.textPrimary, fontSize: 15),
+            for (final mode in TranslationMode.values)
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(mode == _translationMode
+                    ? Icons.radio_button_checked : Icons.radio_button_unchecked),
+                title: Text(mode.label),
+                subtitle: Text(mode.detail),
+                onTap: () => _setTranslationMode(mode),
               ),
-              subtitle: Text(
-                _gistMode
-                    ? 'On — shorter narrative output'
-                    : 'Off — full translation',
-                style: const TextStyle(
-                  color: AppTheme.textSecondary,
-                  fontSize: 12,
-                ),
-              ),
-              value: _gistMode,
-              onChanged: _setGistMode,
-            ),
           ],
         ),
         const SizedBox(height: 12),

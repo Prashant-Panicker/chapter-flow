@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/chapter.dart';
 import '../models/glossary_entry.dart';
 import 'ai_provider.dart';
+import 'translation_exceptions.dart';
 
 /// Central place for everything persisted on-device:
 /// - Hive box "chapters" for offline raw+translated text (keyed by URL)
@@ -21,6 +22,7 @@ class StorageService {
   static const _keyContinuousEnabled = 'continuous_translate_enabled';
   static const _keyFontSize = 'reader_font_size';
   static const _keyGistMode = 'translation_gist_mode';
+  static const _keyTranslationMode = 'translation_mode';
   static const _keyAiProvider = 'ai_provider';
 
   /// Matches the clamp in both readers' text-size buttons.
@@ -269,13 +271,24 @@ class StorageService {
   /// When true, chapters are translated in condensed (gist) style instead of
   /// full literary output. Live Reader only reuses matching cached output.
   Future<void> setGistMode(bool enabled) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_keyGistMode, enabled);
+    await setTranslationMode(enabled ? TranslationMode.gist : TranslationMode.full);
   }
 
-  Future<bool> getGistMode() async {
+  Future<bool> getGistMode() async =>
+      await getTranslationMode() == TranslationMode.gist;
+
+  Future<TranslationMode> getTranslationMode() async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool(_keyGistMode) ?? false;
+    final saved = prefs.getString(_keyTranslationMode);
+    return saved == null
+        ? (prefs.getBool(_keyGistMode) == true ? TranslationMode.gist : TranslationMode.full)
+        : TranslationModeLabels.fromId(saved);
+  }
+
+  Future<void> setTranslationMode(TranslationMode mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyTranslationMode, mode.name);
+    await prefs.setBool(_keyGistMode, mode == TranslationMode.gist);
   }
 
   // ---------------- AI provider selection ----------------

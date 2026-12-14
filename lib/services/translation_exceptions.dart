@@ -35,4 +35,25 @@ enum TranslationMode {
 
   /// Condensed narrative: events, dialogue, and context kept; filler cut.
   gist,
+
+  /// Plot-focused narrative, approximately a quarter of full length.
+  rapid,
+}
+
+extension TranslationModeLabels on TranslationMode {
+  String get label => switch (this) {
+    TranslationMode.full => 'Full translation',
+    TranslationMode.gist => 'Condensed',
+    TranslationMode.rapid => 'Rapid Read',
+  };
+
+  String get detail => switch (this) {
+    TranslationMode.full => '100% · Complete narrative',
+    TranslationMode.gist => 'About 50% · Less filler',
+    TranslationMode.rapid => 'About 25–30% · Main story',
+  };
+
+  static TranslationMode fromId(String? id) => TranslationMode.values.firstWhere(
+    (mode) => mode.name == id, orElse: () => TranslationMode.full,
+  );
 }
