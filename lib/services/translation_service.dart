@@ -237,7 +237,9 @@ class TranslationService {
       final id = row['id'] as int;
       final title = (row['title'] as String).trim();
       if (!expected.contains(id) || title.isEmpty || title.length > 240 ||
-          title.contains('\\n')) continue;
+          title.contains('\n') || title.contains('\r')) {
+        continue;
+      }
       if (result.containsKey(id)) duplicates.add(id);
       result[id] = title;
     }
