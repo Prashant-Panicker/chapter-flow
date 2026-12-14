@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - feature/offline-audiobook-mode # Validate native speech/service changes before merge.
+      - feature/rapid-read-toc-glossary
     paths-ignore:
       - '**/*.md'
       - 'LICENSE'

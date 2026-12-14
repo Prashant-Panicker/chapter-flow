@@ -1,12 +1,36 @@
 import 'dart:typed_data';
 
 import 'package:chapterflow/services/ai_provider.dart';
+import 'package:chapterflow/models/glossary_entry.dart';
 import 'package:chapterflow/services/translation_engine.dart';
 import 'package:chapterflow/services/translation_exceptions.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('user-locked glossary entries override conflicting bindings', () {
+    final engine = _engine('');
+    const corrected = GlossaryEntry(source: '张三', english: 'Zhang San',
+      style: GlossaryStyle.transliteration, type: 'character', locked: true);
+    const corrupt = GlossaryEntry(source: '张三', english: 'Li Si',
+      style: GlossaryStyle.english, type: 'character');
+    expect(engine.relevantTerms('张三 walked away', [corrupt, corrected]), [corrected]);
+  });
+
+  test('Rapid Read uses a dedicated condensed prompt', () async {
+    RequestOptions? request;
+    final engine = _engine(
+      'data: {"choices":[{"delta":{"content":"Concise narrative"},"finish_reason":"stop"}]}\n'
+      'data: [DONE]\n',
+      mode: TranslationMode.rapid,
+      onRequest: (value) => request = value,
+    );
+    await engine.translateChunk('source', terms: const [], continuity: '',
+      shouldCancel: () => false, onStreamProgress: (_) {});
+    final messages = (request!.data as Map)['messages'] as List;
+    expect((messages.first as Map)['content'], contains('25–30%'));
+  });
+
   test('accepts a normally completed translation stream', () async {
     final engine = _engine(
       'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}\n'
@@ -106,13 +130,14 @@ void main() {
   });
 }
 
-TranslationEngine _engine(String body) {
+TranslationEngine _engine(String body, {TranslationMode mode = TranslationMode.full,
+  void Function(RequestOptions)? onRequest}) {
   final dio = Dio(BaseOptions(baseUrl: 'https://test.invalid'))
-    ..httpClientAdapter = _StreamAdapter(body);
+    ..httpClientAdapter = _StreamAdapter(body, onRequest: onRequest);
   return TranslationEngine(
     dio: dio,
     model: 'test-model',
-    mode: TranslationMode.full,
+    mode: mode,
     provider: AiProvider.kimi,
     cancelToken: CancelToken(),
     modelParams: ({
@@ -125,7 +150,9 @@ TranslationEngine _engine(String body) {
 }
 
 class _StreamAdapter implements HttpClientAdapter {
-  _StreamAdapter(this.body);
+  _StreamAdapter(this.body, {this.onRequest});
+
+  final void Function(RequestOptions)? onRequest;
 
   final String body;
 
@@ -135,6 +162,7 @@ class _StreamAdapter implements HttpClientAdapter {
     Stream<Uint8List>? requestStream,
     Future<void>? cancelFuture,
   ) async {
+    onRequest?.call(options);
     return ResponseBody.fromString(body, 200);
   }
 

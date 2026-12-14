@@ -23,12 +23,14 @@ class GlossaryEntry {
   final String english;
   final GlossaryStyle style;
   final String type;
+  final bool locked;
 
   const GlossaryEntry({
     required this.source,
     required this.english,
     required this.style,
     required this.type,
+    this.locked = false,
   });
 
   /// Identity used for de-duplication.
@@ -91,13 +93,14 @@ class GlossaryEntryAdapter extends TypeAdapter<GlossaryEntry> {
           ? GlossaryStyle.values[styleIndex]
           : GlossaryStyle.english,
       type: fields[3] as String? ?? '',
+      locked: fields[4] as bool? ?? false,
     );
   }
 
   @override
   void write(BinaryWriter writer, GlossaryEntry obj) {
     writer
-      ..writeByte(4)
+      ..writeByte(5)
       ..writeByte(0)
       ..write(obj.source)
       ..writeByte(1)
@@ -105,6 +108,8 @@ class GlossaryEntryAdapter extends TypeAdapter<GlossaryEntry> {
       ..writeByte(2)
       ..write(obj.style.index)
       ..writeByte(3)
-      ..write(obj.type);
+      ..write(obj.type)
+      ..writeByte(4)
+      ..write(obj.locked);
   }
 }

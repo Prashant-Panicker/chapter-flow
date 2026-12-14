@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../main.dart' show browserNavigationUrl, rootTabIndex;
 import '../models/chapter.dart';
@@ -11,6 +12,9 @@ import '../widgets/reader_nav_bar.dart';
 import '../widgets/narration_bar.dart';
 import '../services/offline_speech.dart' show narrationFingerprint;
 import '../widgets/reader_title_header.dart';
+import '../widgets/glossary_manager.dart';
+import '../widgets/retranslate_dialog.dart';
+import '../widgets/translated_toc.dart';
 
 enum _OfflineViewMode { english, bilingual, source }
 
@@ -26,6 +30,13 @@ class OfflineReaderScreen extends StatefulWidget {
 class _OfflineReaderScreenState extends State<OfflineReaderScreen>
     with WidgetsBindingObserver {
   final ScrollController _scrollController = ScrollController();
+  bool _fullscreen = false;
+
+  void _toggleFullscreen() {
+    setState(() => _fullscreen = !_fullscreen);
+    unawaited(SystemChrome.setEnabledSystemUIMode(
+      _fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge));
+  }
   late Chapter _chapter;
   _OfflineViewMode _mode = _OfflineViewMode.english;
   double _fontSize = StorageService.defaultFontSize;
@@ -43,6 +54,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
 
   @override
   void dispose() {
+    if (_fullscreen) unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     WidgetsBinding.instance.removeObserver(this);
     _persistProgress();
     _scrollController.dispose();
@@ -113,6 +125,34 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
   /// Follows a saved link. A chapter that is still in the library opens
   /// instantly and stays offline; anything else needs the live page, which
   /// only exists on the Browser tab.
+  Future<void> _openToc() async {
+    final toc = _chapter.tocUrl;
+    if (toc == null) return;
+    final selection = await showTranslatedToc(context,
+      tocUrl: toc, currentUrl: _chapter.url, book: _chapter.displayBookTitle);
+    if (!mounted || selection == null) return;
+    if (selection.originalPage) {
+      await _openInBrowser(selection.url, 'Opening original contents.');
+    } else if (selection.url != _chapter.url) {
+      await _follow(selection.url, label: 'Chapter');
+    }
+  }
+
+  Future<void> _manageGlossary() async {
+    await NarrationController.instance.stopSession();
+    if (!mounted) return;
+    await showGlossaryManager(context, _chapter.seriesKey);
+  }
+
+  Future<void> _retranslate() async {
+    await NarrationController.instance.stopSession();
+    if (!mounted) return;
+    final replacement = await showRetranslateDialog(context, _chapter);
+    if (!mounted || replacement == null) return;
+    setState(() { _chapter = replacement; _restoredPosition = false; });
+    _restoreProgress();
+  }
+
   Future<void> _follow(String? url, {required String label}) async {
     if (url == null || url.isEmpty) return;
     _persistProgress();
@@ -138,7 +178,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
     final target = _chapter.nextUrl;
     if (!mounted || !isCurrent() || target == null || target == source) return null;
     final next = StorageService.instance.getChapter(target);
-    if (next == null || !next.isFullyTranslated ||
+    if (next == null || !next.isFullyTranslated || next.checkpointVersion < 0 ||
         next.translationMode != _chapter.translationMode) {
       return null;
     }
@@ -197,9 +237,14 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    return PopScope(
+      canPop: !_fullscreen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _fullscreen) _toggleFullscreen();
+      },
+      child: Scaffold(
       backgroundColor: AppTheme.bg,
-      appBar: AppBar(
+      appBar: _fullscreen ? null : AppBar(
         toolbarHeight: 64,
         title: ReaderTitleHeader(
           chapterTitle: _chapter.displayChapterTitle,
@@ -235,11 +280,28 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
             ],
             icon: const Icon(Icons.visibility_outlined),
           ),
+          PopupMenuButton<String>(
+            tooltip: 'Chapter options',
+            onSelected: (value) {
+              if (value == 'fullscreen') { _toggleFullscreen(); }
+              if (value == 'retranslate') { unawaited(_retranslate()); }
+              if (value == 'glossary') { unawaited(_manageGlossary()); }
+            },
+            itemBuilder: (_) => [
+              const PopupMenuItem(value: 'fullscreen', child: Text('Full screen')),
+              PopupMenuItem(value: 'retranslate', enabled: _chapter.rawText.trim().isNotEmpty, child: const Text('Retranslate chapter')),
+              const PopupMenuItem(value: 'glossary', child: Text('Manage glossary')),
+            ],
+          ),
         ],
       ),
-      body: Column(
+      floatingActionButton: _fullscreen ? FloatingActionButton.small(
+        tooltip: 'Exit full screen', onPressed: _toggleFullscreen,
+        child: const Icon(Icons.fullscreen_exit),
+      ) : null,
+      body: SafeArea(top: _fullscreen, bottom: _fullscreen, child: Column(
         children: [
-          if (!_chapter.isFullyTranslated)
+          if (!_fullscreen && !_chapter.isFullyTranslated)
             Padding(
               padding: const EdgeInsets.all(12),
               child: Column(
@@ -280,8 +342,8 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
             ),
           ),
         ],
-      ),
-      bottomNavigationBar: Column(
+      )),
+      bottomNavigationBar: Offstage(offstage: _fullscreen, child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           if (_chapter.isFullyTranslated)
@@ -302,13 +364,14 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
             onPrev: () =>
                 _follow(_chapter.prevUrl, label: 'Previous chapter'),
             onNext: () => _follow(_chapter.nextUrl, label: 'Next chapter'),
-            onToc: () => _follow(_chapter.tocUrl, label: 'Contents'),
+            onToc: _openToc,
             autoTranslateEnabled: _continuousEnabled,
             autoTranslateBusy: false,
             onAutoTranslateChanged: _setContinuousEnabled,
             showAutoTranslate: false,
           ),
         ],
+      )),
       ),
     );
   }

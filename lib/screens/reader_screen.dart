@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 import '../models/chapter.dart';
@@ -19,6 +20,9 @@ import '../widgets/reader_nav_bar.dart';
 import '../widgets/narration_bar.dart';
 import '../services/offline_speech.dart' show narrationFingerprint;
 import '../widgets/reader_title_header.dart';
+import '../widgets/glossary_manager.dart';
+import '../widgets/retranslate_dialog.dart';
+import '../widgets/translated_toc.dart';
 
 enum ReaderViewMode { english, bilingual, source }
 
@@ -74,6 +78,13 @@ class _ReaderScreenState extends State<ReaderScreen>
   String? _tocUrl;
 
   final ScrollController _scrollController = ScrollController();
+  bool _fullscreen = false;
+
+  void _toggleFullscreen() {
+    setState(() => _fullscreen = !_fullscreen);
+    unawaited(SystemChrome.setEnabledSystemUIMode(
+      _fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge));
+  }
 
   ReaderViewMode _viewMode = ReaderViewMode.english;
   bool _continuousEnabled = false;
@@ -131,6 +142,7 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   @override
   void dispose() {
+    if (_fullscreen) unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_backgroundInterruptions?.cancel());
     _cancelRequested = true;
@@ -197,8 +209,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _loadPrefsAndMaybeTranslate() async {
     final enabled = await StorageService.instance.getContinuousEnabled();
     final fontSize = await StorageService.instance.getFontSize();
-    final gist = await StorageService.instance.getGistMode();
-    final mode = gist ? 'gist' : 'full';
+    final mode = (await StorageService.instance.getTranslationMode()).name;
     final stored = StorageService.instance.getChapter(_url);
     final cached =
         stored?.canReuseTranslation(_rawText, mode) == true ? stored : null;
@@ -257,11 +268,11 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
       return null;
     }
-    final gist = await StorageService.instance.getGistMode();
+    final mode = await StorageService.instance.getTranslationMode();
     return TranslationService(
       apiKey: key,
       provider: provider,
-      mode: gist ? TranslationMode.gist : TranslationMode.full,
+      mode: mode,
     );
   }
 
@@ -814,9 +825,8 @@ class _ReaderScreenState extends State<ReaderScreen>
           );
           final bookChanged = bookTitle != _sourceBookTitle;
           final savedChapter = StorageService.instance.getChapter(currentUrl);
-          final gist = await StorageService.instance.getGistMode();
+          final mode = (await StorageService.instance.getTranslationMode()).name;
           if (!mounted) return;
-          final mode = gist ? 'gist' : 'full';
           final reusableChapter =
               savedChapter?.canReuseTranslation(bodyText, mode) == true
                   ? savedChapter
@@ -878,8 +888,14 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   Future<void> _openToc() async {
-    if (_tocUrl == null) {
-      _showSnack('TOC unavailable.');
+    final toc = _tocUrl;
+    if (toc == null || _busy || _translating) return;
+    final openedFrom = _url;
+    final selection = await showTranslatedToc(context,
+      tocUrl: toc, currentUrl: _url, book: _displayBookTitle);
+    if (!mounted || selection == null || _url != openedFrom) return;
+    if (!selection.originalPage) {
+      if (selection.url != _url) await _navigate(selection.url);
       return;
     }
     _cancelNextPrefetch();
@@ -890,11 +906,88 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (!mounted) return;
     try {
       await widget.webViewController.loadUrl(
-        urlRequest: URLRequest(url: WebUri(_tocUrl!)),
+        urlRequest: URLRequest(url: WebUri(selection.url)),
       );
       if (mounted) Navigator.of(context).pop();
     } catch (_) {
       _showSnack('TOC failed to open.');
+    }
+  }
+
+  String get _seriesKey => Chapter.seriesKeyFor(
+    Uri.tryParse(_url)?.host ?? '', _sourceBookTitle, fallbackUrl: _tocUrl ?? _url);
+
+  Future<void> _prepareChapterOptions() async {
+    setState(() => _busy = true);
+    final pending = _prefetchFuture;
+    _cancelNextPrefetch();
+    _titleResolutionId++;
+    _titleTranslator?.cancel();
+    await NarrationController.instance.stopSession();
+    await pending;
+  }
+
+  Future<void> _manageGlossary() async {
+    if (_busy || _translating) return;
+    await _prepareChapterOptions();
+    if (!mounted) return;
+    try {
+      String signature() => StorageService.instance.glossaryFor(_seriesKey)
+        .map((e) => '${e.pinKey}|${e.style.name}|${e.type}|${e.locked}').join('\n');
+      final before = signature();
+      await showGlossaryManager(context, _seriesKey);
+      if (!mounted) return;
+      if (before != signature()) {
+        _glossaryReady = false;
+        _glossary = [];
+        if (!_translationComplete) {
+          _completedParts = [];
+          _checkpointChunks = 0;
+          _translatedText = '';
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+        _scheduleNextPrefetch();
+      }
+    }
+  }
+
+  Future<void> _retranslate() async {
+    if (_busy || _translating || _rawText.trim().isEmpty) return;
+    await _prepareChapterOptions();
+    if (!mounted) return;
+    try {
+      final old = StorageService.instance.getChapter(_url);
+      final snapshot = Chapter(
+        id: _url, url: _url, bookTitle: _sourceBookTitle,
+        bookTitleEnglish: _englishBookTitle,
+        chapterTitle: _sourceChapterTitle.isEmpty ? _pageTitle : _sourceChapterTitle,
+        chapterTitleEnglish: _englishChapterTitle, chapterNumber: _chapterNumber,
+        rawText: _rawText, translatedText: _translatedText,
+        savedAt: old?.savedAt ?? DateTime.now(), lastReadAt: DateTime.now(),
+        sourceDomain: Uri.tryParse(_url)?.host ?? '',
+        prevUrl: _prevUrl, nextUrl: _nextUrl, tocUrl: _tocUrl,
+        translationMode: _translationMode, checkpointVersion: Chapter.currentCheckpointVersion,
+      );
+      final updated = await showRetranslateDialog(context, snapshot);
+      if (!mounted || updated == null) return;
+      setState(() {
+        _translatedText = updated.translatedText;
+        _translationMode = updated.translationMode;
+        _translationComplete = true;
+        _checkpointChunks = 0;
+        _completedParts = [];
+        _glossaryReady = false;
+        _glossary = [];
+      });
+      _restoreProgress(0);
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+        _scheduleNextPrefetch();
+      }
     }
   }
 
@@ -960,9 +1053,14 @@ class _ReaderScreenState extends State<ReaderScreen>
         _translatedText.isEmpty &&
         !_translating;
 
-    return Scaffold(
+    return PopScope(
+      canPop: !_fullscreen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _fullscreen) _toggleFullscreen();
+      },
+      child: Scaffold(
       backgroundColor: AppTheme.bg,
-      appBar: AppBar(
+      appBar: _fullscreen ? null : AppBar(
         toolbarHeight: 64,
         title: ReaderTitleHeader(
           chapterTitle: _displayChapterTitle,
@@ -998,11 +1096,28 @@ class _ReaderScreenState extends State<ReaderScreen>
             ],
             icon: const Icon(Icons.visibility_outlined),
           ),
+          PopupMenuButton<String>(
+            tooltip: 'Chapter options',
+            onSelected: (value) {
+              if (value == 'fullscreen') { _toggleFullscreen(); }
+              if (value == 'retranslate') { unawaited(_retranslate()); }
+              if (value == 'glossary') { unawaited(_manageGlossary()); }
+            },
+            itemBuilder: (_) => [
+              const PopupMenuItem(value: 'fullscreen', child: Text('Full screen')),
+              PopupMenuItem(value: 'retranslate', enabled: !_busy && !_translating && _rawText.trim().isNotEmpty, child: const Text('Retranslate chapter')),
+              PopupMenuItem(value: 'glossary', enabled: !_busy && !_translating, child: const Text('Manage glossary')),
+            ],
+          ),
         ],
       ),
-      body: Column(
+      floatingActionButton: _fullscreen ? FloatingActionButton.small(
+        tooltip: 'Exit full screen', onPressed: _toggleFullscreen,
+        child: const Icon(Icons.fullscreen_exit),
+      ) : null,
+      body: SafeArea(top: _fullscreen, bottom: _fullscreen, child: Column(
         children: [
-          if (_translating)
+          if (!_fullscreen && _translating)
             Container(
               width: double.infinity,
               padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
@@ -1028,7 +1143,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                 ],
               ),
             ),
-          if (showTranslateButton)
+          if (!_fullscreen && showTranslateButton)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
               child: SizedBox(
@@ -1046,7 +1161,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                 ),
               ),
             ),
-          if (_prefetchStatus != null && _continuousEnabled)
+          if (!_fullscreen && _prefetchStatus != null && _continuousEnabled)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
               child: Text(
@@ -1085,8 +1200,8 @@ class _ReaderScreenState extends State<ReaderScreen>
                   ),
           ),
         ],
-      ),
-      bottomNavigationBar: Column(
+      )),
+      bottomNavigationBar: Offstage(offstage: _fullscreen, child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           if (_preferencesLoaded && !_busy)
@@ -1120,6 +1235,7 @@ class _ReaderScreenState extends State<ReaderScreen>
             onToc: _openToc,
           ),
         ],
+      )),
       ),
     );
   }
