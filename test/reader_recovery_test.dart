@@ -15,6 +15,28 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets('offline full screen hides controls and restores them', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final chapter = Chapter(
+      id: 'https://test.invalid/1', url: 'https://test.invalid/1',
+      bookTitle: 'Book', chapterTitle: 'Chapter 1', rawText: 'Source',
+      translatedText: 'Readable text', savedAt: DateTime(2026),
+      lastReadAt: DateTime(2026), sourceDomain: 'test.invalid',
+    );
+    await tester.pumpWidget(MaterialApp(home: OfflineReaderScreen(chapter: chapter)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Chapter options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Full screen'));
+    await tester.pumpAndSettle();
+    expect(find.text('Readable text'), findsOneWidget);
+    expect(find.byTooltip('Chapter options'), findsNothing);
+    expect(find.byTooltip('Exit full screen'), findsOneWidget);
+    await tester.tap(find.byTooltip('Exit full screen'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Chapter options'), findsOneWidget);
+  });
+
   setUp(() {
     SharedPreferences.setMockInitialValues({
       'continuous_translate_enabled': true,
