@@ -11,6 +11,7 @@ import '../services/ai_provider.dart';
 import '../services/background_processing.dart';
 import '../services/narration_controller.dart';
 import '../services/extraction_js.dart';
+import '../services/interface_labels.dart';
 import '../services/js_result.dart';
 import '../services/next_chapter_prefetch.dart';
 import '../services/storage_service.dart';
@@ -116,6 +117,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void>? _browserSync;
   String? _pendingScrollRestore;
 
+  String _cleanEnglish(String text) => InterfaceLabels.stripTranslation(
+    text, _rawText, StorageService.instance.glossaryFor(_seriesKey),
+  );
+
   String get _narrationId => '$_url:$_translationMode:${narrationFingerprint(_rawText)}';
 
   // Translation callbacks run independently of Flutter's rendering frames.
@@ -123,7 +128,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   void _publishNarration() {
     NarrationController.instance.updateChapter(
       resumeId: _narrationId,
-      text: _translationComplete ? _translatedText : _completedParts.join('\n\n'),
+      text: _cleanEnglish(_translationComplete ? _translatedText : _completedParts.join('\n\n')),
       inputComplete: _translationComplete,
       translationActive: _translating && !_cancelRequested,
     );
@@ -583,7 +588,8 @@ class _ReaderScreenState extends State<ReaderScreen>
       resumeId: '${chapter.url}:${chapter.translationMode}:${narrationFingerprint(chapter.rawText)}',
       title: chapter.displayChapterTitle,
       book: chapter.displayBookTitle,
-      text: chapter.translatedText,
+      text: InterfaceLabels.stripTranslation(chapter.translatedText,
+          chapter.rawText, StorageService.instance.glossaryFor(chapter.seriesKey)),
       onSelected: () {
         if (!mounted || _url != source) return;
         _persistProgress();
@@ -929,26 +935,33 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   Future<void> _manageGlossary() async {
     if (_busy || _translating) return;
-    await _prepareChapterOptions();
-    if (!mounted) return;
+    final series = _seriesKey;
+    var preparingEdit = false;
     try {
-      String signature() => StorageService.instance.glossaryFor(_seriesKey)
-        .map((e) => '${e.pinKey}|${e.style.name}|${e.type}|${e.locked}').join('\n');
-      final before = signature();
-      await showGlossaryManager(context, _seriesKey);
-      if (!mounted) return;
-      if (before != signature()) {
-        _glossaryReady = false;
-        _glossary = [];
-        if (!_translationComplete) {
-          _completedParts = [];
-          _checkpointChunks = 0;
-          _translatedText = '';
+      // Browsing the glossary must not cancel a running or ready prefetch.
+      // Stop dependent work only immediately before the first real mutation.
+      await showGlossaryManager(context, series, beforeChange: () async {
+        if (!mounted || _seriesKey != series || _translating) {
+          throw StateError('Reader changed while the glossary was open');
         }
-      }
+        preparingEdit = true;
+        await _prepareChapterOptions();
+        if (!mounted || _seriesKey != series) {
+          throw StateError('Reader changed while preparing the glossary edit');
+        }
+      });
     } finally {
-      if (mounted) {
-        setState(() => _busy = false);
+      if (mounted && preparingEdit) {
+        setState(() {
+          _glossaryReady = false;
+          _glossary = [];
+          if (!_translationComplete) {
+            _completedParts = [];
+            _checkpointChunks = 0;
+            _translatedText = '';
+          }
+          _busy = false;
+        });
         _scheduleNextPrefetch();
       }
     }
@@ -1036,12 +1049,12 @@ class _ReaderScreenState extends State<ReaderScreen>
   String get _displayText {
     switch (_viewMode) {
       case ReaderViewMode.english:
-        return _translatedText.isEmpty ? '' : _translatedText;
+        return _cleanEnglish(_translatedText);
       case ReaderViewMode.source:
         return _rawText;
       case ReaderViewMode.bilingual:
         final eng =
-            _translatedText.isEmpty ? '(Not translated yet)' : _translatedText;
+            _translatedText.isEmpty ? '(Not translated yet)' : _cleanEnglish(_translatedText);
         return '$_rawText\n\n──── English ────\n\n$eng';
     }
   }
@@ -1211,9 +1224,9 @@ class _ReaderScreenState extends State<ReaderScreen>
               resumeId: _narrationId,
               title: _displayChapterTitle,
               book: _displayBookTitle,
-              text: _translationComplete
+              text: _cleanEnglish(_translationComplete
                   ? _translatedText
-                  : _completedParts.join('\n\n'),
+                  : _completedParts.join('\n\n')),
               inputComplete: _translationComplete,
               translationActive: _translating,
               nextChapter: _nextNarrationChapter,

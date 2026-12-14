@@ -3,18 +3,21 @@ import 'package:flutter/material.dart';
 import '../models/glossary_entry.dart';
 import '../services/storage_service.dart';
 
-Future<bool> showGlossaryManager(BuildContext context, String seriesKey) async {
+Future<bool> showGlossaryManager(BuildContext context, String seriesKey, {
+  Future<void> Function()? beforeChange,
+}) async {
   final changed = await showModalBottomSheet<bool>(
     context: context, isScrollControlled: true, useSafeArea: true,
     showDragHandle: true, isDismissible: false, enableDrag: false,
-    builder: (_) => _GlossaryManager(seriesKey),
+    builder: (_) => _GlossaryManager(seriesKey, beforeChange),
   );
   return changed ?? false;
 }
 
 class _GlossaryManager extends StatefulWidget {
-  const _GlossaryManager(this.seriesKey);
+  const _GlossaryManager(this.seriesKey, this.beforeChange);
   final String seriesKey;
+  final Future<void> Function()? beforeChange;
 
   @override
   State<_GlossaryManager> createState() => _GlossaryManagerState();
@@ -24,11 +27,17 @@ class _GlossaryManagerState extends State<_GlossaryManager> {
   final _storage = StorageService.instance;
   String _query = '';
   bool _changed = false;
+  bool _prepared = false;
   bool _busy = false;
 
   Future<void> _change(Future<void> Function() action) async {
     setState(() => _busy = true);
     try {
+      if (!_prepared) {
+        await widget.beforeChange?.call();
+        _prepared = true;
+      }
+      if (!mounted) return;
       await action();
       _changed = true;
     } catch (_) {
@@ -45,6 +54,11 @@ class _GlossaryManagerState extends State<_GlossaryManager> {
     final result = await showDialog<GlossaryEntry>(
       context: context, builder: (_) => _EditTerm(entry));
     if (result == null || !mounted) return;
+    if (entry != null && entry.source == result.source &&
+        entry.english == result.english && entry.type == result.type &&
+        entry.style == result.style && entry.locked == result.locked) {
+      return;
+    }
     await _change(() => _storage.editGlossary(widget.seriesKey, result, previous: entry));
   }
 
@@ -58,7 +72,9 @@ class _GlossaryManagerState extends State<_GlossaryManager> {
           FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Reset')),
         ],
       ));
-    if (yes == true && mounted) await _change(() => _storage.resetGlossary(widget.seriesKey));
+    if (yes == true && mounted && _storage.glossaryFor(widget.seriesKey).isNotEmpty) {
+      await _change(() => _storage.resetGlossary(widget.seriesKey));
+    }
   }
 
   @override
@@ -112,7 +128,7 @@ class _EditTermState extends State<_EditTerm> {
   late final _english = TextEditingController(text: widget.entry?.english);
   late final _type = TextEditingController(text: widget.entry?.type);
   late bool _name = widget.entry?.style == GlossaryStyle.transliteration;
-  bool _locked = true;
+  late bool _locked = widget.entry?.locked ?? true;
   String? _error;
 
   @override

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/chapter.dart';
 import '../models/glossary_entry.dart';
 import '../services/background_processing.dart';
+import '../services/interface_labels.dart';
 import '../services/narration_controller.dart';
 import '../services/storage_service.dart';
 import '../services/translation_service.dart';
@@ -69,7 +70,9 @@ class _RetranslateDialogState extends State<_RetranslateDialog> {
       _translator = translator;
       final chapter = widget.chapter;
       final old = _storage.glossaryFor(chapter.seriesKey);
-      var glossary = _repair == GlossaryRepair.ignore ? <GlossaryEntry>[] : old;
+      // Interface exclusions are not translation mappings and still apply in ignore mode.
+      var glossary = _repair == GlossaryRepair.ignore
+          ? old.where(InterfaceLabels.isInterfaceLabel).toList() : old;
       var fresh = <GlossaryEntry>[];
       if (_repair == GlossaryRepair.rebuild) {
         setState(() => _status = 'Rebuilding glossary…');
@@ -84,7 +87,7 @@ class _RetranslateDialogState extends State<_RetranslateDialog> {
         final seen = <String>{};
         fresh = fresh.where((e) => !sources.contains(e.source) &&
             seen.add('${e.source}|${e.style.name}')).toList();
-        glossary = [...locked, ...fresh];
+        glossary = [...locked, ...fresh, ...old.where(InterfaceLabels.isInterfaceLabel)];
       }
       if (_cancelled || !mounted) throw TranslationCancelledException();
       final result = await translator.translateChapter(rawText: chapter.rawText,

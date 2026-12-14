@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 
 import '../models/glossary_entry.dart';
 import 'ai_provider.dart';
+import 'interface_labels.dart';
 import 'translation_engine.dart';
 import 'translation_exceptions.dart';
 import 'translation_prompts.dart';
@@ -407,10 +408,9 @@ class TranslationService {
       if (shouldCancel()) {
         throw TranslationCancelledException();
       }
-      final terms = _engine.relevantTerms(
-        chunks[i],
-        glossary?.call() ?? const [],
-      );
+      final known = glossary?.call() ?? const <GlossaryEntry>[];
+      final terms = _engine.relevantTerms(chunks[i], known);
+      final interfaceLabels = InterfaceLabels.forSource(chunks[i], known);
       final continuity = translatedParts.isEmpty
           ? ''
           : _engine.tailOf(
@@ -424,6 +424,7 @@ class TranslationService {
           index: i,
           total: total,
           terms: terms,
+          interfaceLabels: interfaceLabels,
           continuity: continuity,
           shouldCancel: shouldCancel,
           onRetry: onRetry,
