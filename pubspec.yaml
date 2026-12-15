@@ -1,7 +1,7 @@
 name: chapterflow
 description: ChapterFlow — site-aware novel reader with owned Prev/TOC/Next chrome and continuous English translation.
 publish_to: 'none'
-version: 0.2.1
+version: 0.2.2
 
 environment:
   sdk: '>=3.12.0 <4.0.0'
