@@ -43,6 +43,7 @@ class StorageService {
   static const _draftsBoxName = 'chapter_drafts';
   static const _recoveryBoxName = 'translation_recovery';
   static const _rebuildKey = 'rebuild';
+  static const _ambiguousContentsKey = 'ambiguous_contents_paths';
   static const _glossaryBoxName = 'glossaries';
   static const _keyLastUrl = 'last_url';
   static const _keyContinuousEnabled = 'continuous_translate_enabled';
@@ -68,6 +69,8 @@ class StorageService {
   late Box<List<dynamic>> _recoveryBox;
   final _writers = <String, ChapterWrite>{};
   final _deletingSeries = <String>{};
+  final _contentsAliases = <String, Map<String, String>>{};
+  final _ambiguousContents = <String>{};
   Future<void> _mutations = Future.value();
   late Box<List<dynamic>> _glossaryBox;
   bool _initialized = false;
@@ -93,23 +96,80 @@ class StorageService {
     _draftsBox = await Hive.openBox<Chapter>(_draftsBoxName);
     _recoveryBox = await Hive.openBox<List<dynamic>>(_recoveryBoxName);
     await _replayRebuild();
+    _ambiguousContents.addAll(
+        _recoveryBox.get(_ambiguousContentsKey)?.whereType<String>() ?? const []);
     await _migrateSeriesKeys();
     // Note: pruneAllSeries() is not called at startup to avoid silent data loss.
     // Call it explicitly if you want to enforce the retention policy.
     _initialized = true;
   }
 
+  void _rememberContents(Chapter chapter) {
+    final contents = chapter.tocUrl;
+    if (contents == null) return;
+    final path = Chapter.seriesKeyFor(chapter.url);
+    final key = chapter.seriesKey;
+    if (path.startsWith('path:') && path != key) {
+      _contentsAliases.putIfAbsent(path, () => {})[key] = contents;
+    }
+  }
+
+  void _indexContents() {
+    _contentsAliases.clear();
+    for (final box in [_chaptersBox, _draftsBox]) {
+      for (final chapter in box.values) {
+        _rememberContents(chapter);
+      }
+    }
+  }
+
+  String? _compatibleContentsFor(String url) {
+    final path = Chapter.seriesKeyFor(url);
+    if (_ambiguousContents.contains(path)) return null;
+    final matches = _contentsAliases[path];
+    return matches?.length == 1 ? matches!.values.single : null;
+  }
+
+  Future<void> _preserveAmbiguousContents() async {
+    final updated = {
+      ..._ambiguousContents,
+      for (final entry in _contentsAliases.entries)
+        if (entry.value.length > 1) entry.key,
+    };
+    if (updated.length == _ambiguousContents.length) return;
+    // Deleting evidence for one work cannot make the other an inferred match.
+    await _recoveryBox.put(_ambiguousContentsKey, updated.toList());
+    await _recoveryBox.flush();
+    _ambiguousContents.addAll(updated);
+  }
+
   Future<void> _migrateSeriesKeys() async {
-    const marker = 'series_keys_v3';
-    if (_recoveryBox.containsKey(marker)) return;
-    final migrateLegacyTitles = !_recoveryBox.containsKey('series_keys_v2');
+    const marker = 'series_keys_v4';
+    final upgrade = !_recoveryBox.containsKey(marker);
+    final fromV3 = _recoveryBox.containsKey('series_keys_v3');
+    final migrateLegacyTitles = upgrade && !fromV3 &&
+        !_recoveryBox.containsKey('series_keys_v2');
+    _indexContents();
+    if (!upgrade && _contentsAliases.isEmpty) return;
+
     final destinations = <String, Set<String>>{};
     final previousKeys = <String, Set<String>>{};
     final highestRevision = <String, int>{};
+    final repairs = <String>{};
+    final updates = <Box<Chapter>, Map<String, Chapter>>{};
     for (final box in [_chaptersBox, _draftsBox]) {
       for (final chapter in box.values) {
-        final key = chapter.seriesKey;
-        final previous = chapter.previousSeriesKey;
+        final contents = chapter.tocUrl ?? _compatibleContentsFor(chapter.url);
+        final resolved = contents == chapter.tocUrl
+            ? chapter
+            : chapter.copyWith(tocUrl: contents);
+        if (!identical(resolved, chapter)) {
+          updates.putIfAbsent(box, () => {})[chapter.id] = resolved;
+        }
+        final key = resolved.seriesKey;
+        final previous = !upgrade
+            ? chapter.seriesKey
+            : fromV3 ? chapter.seriesKeyV3 : chapter.previousSeriesKey;
         destinations.putIfAbsent(previous, () => {}).add(key);
         previousKeys.putIfAbsent(key, () => {}).add(previous);
         highestRevision.update(key,
@@ -118,11 +178,15 @@ class StorageService {
         if (migrateLegacyTitles) {
           destinations.putIfAbsent(chapter.legacySeriesKey, () => {}).add(key);
         }
+        if (upgrade && fromV3 && previous == key &&
+            _hasV3RevisionCollision(chapter, key)) {
+          repairs.add(key);
+        }
       }
     }
+    if (!upgrade && updates.isEmpty) return;
 
-    // A key that used to encompass multiple works stays archived. The
-    // migration never copies it into any of those works.
+    // Old keys that point to several works remain archived.
     final imports = <String, Map<String, List<dynamic>>>{};
     for (final entry in destinations.entries) {
       if (entry.value.length != 1) continue;
@@ -133,50 +197,89 @@ class StorageService {
       imports.putIfAbsent(key, () => {})[entry.key] = record;
     }
 
-    for (final entry in imports.entries) {
+    for (final entry in previousKeys.entries) {
       final key = entry.key;
-      final current = _glossaryBox.get(key);
-      final records = entry.value;
-      if (current == null && records.length == 1 &&
-          previousKeys[key]?.length == 1 &&
-          previousKeys[key]?.single == records.keys.single) {
-        // The glossary and its checkpoints kept the same revision history.
-        await _glossaryBox.put(key, records.values.single);
+      final sources = entry.value;
+      final records = imports[key] ?? const {};
+      if (sources.length == 1 && sources.contains(key) &&
+          records.isEmpty && !repairs.contains(key)) {
         continue;
       }
-      final terms = current?.whereType<GlossaryEntry>().toList() ?? [];
+      final current = _glossaryBox.get(key);
+      if (current == null && sources.length == 1 && !sources.contains(key)) {
+        if (records.isEmpty && destinations[sources.single]?.length == 1) {
+          continue;
+        }
+        if (records.length == 1 && records.containsKey(sources.single)) {
+          // The entire history moved intact. Current checkpoints remain valid.
+          await _glossaryBox.put(key, records.values.single);
+          continue;
+        }
+      }
       final currentRevision = _recordRevision(current);
-      if (currentRevision > 0 && terms.isEmpty) continue;
-      final occupied = terms.map((term) => term.source).toSet();
-      final candidates = <String, List<GlossaryEntry>>{};
-      var revision = max(currentRevision, highestRevision[key] ?? 0);
-      for (final record in records.values) {
-        revision = max(revision, _recordRevision(record));
-        for (final term in record.whereType<GlossaryEntry>()) {
-          if (!occupied.contains(term.source)) {
-            candidates.putIfAbsent(term.source, () => []).add(term);
-          }
-        }
-      }
-      final incoming = <GlossaryEntry>[];
-      for (final matching in candidates.values) {
-        final locked = matching.where((term) => term.locked).toList();
-        final pins = locked
-            .map((term) => (term.pinKey, term.style, term.type))
-            .toSet();
-        if (pins.length <= 1) {
-          incoming.addAll(locked.isEmpty ? matching : [locked.first]);
-        }
-      }
+      final terms = current?.whereType<GlossaryEntry>().toList() ?? [];
       final before = terms.length;
-      _mergeTerms(terms, incoming);
-      if (current != null && before == terms.length) continue;
-      // A merged glossary starts a new history. Old drafts remain on disk
-      // but cannot be mistaken for resumable work under the merged glossary.
-      await _glossaryBox.put(key, [revision + 1, ...terms]);
+      // Respect a destination glossary explicitly cleared by the reader.
+      if (currentRevision == 0 || terms.isNotEmpty) {
+        _mergeArchivedTerms(terms, records.values);
+      }
+      final revisionFloor = records.values.fold(highestRevision[key] ?? 0,
+          (floor, record) => max(floor, _recordRevision(record)));
+      // A moved chapter can have the same revision number by coincidence.
+      // Cross the stored revisions even if every imported term was rejected.
+      final revision = max(revisionFloor + 1,
+          currentRevision + (terms.length == before ? 0 : 1));
+      if (revision != currentRevision) {
+        await _glossaryBox.put(key, [revision, ...terms]);
+      }
     }
     await _glossaryBox.flush();
-    await _recoveryBox.put(marker, [true]);
+    for (final entry in updates.entries) {
+      await entry.key.putAll(entry.value);
+      await entry.key.flush();
+    }
+    if (upgrade) await _recoveryBox.put(marker, [true]);
+  }
+
+  bool _hasV3RevisionCollision(Chapter chapter, String key) {
+    if ((chapter.hasBeenRead && chapter.isFullyTranslated) ||
+        chapter.previousSeriesKey == key) {
+      return false;
+    }
+    final archive = _glossaryBox.get(chapter.previousSeriesKey);
+    final current = _glossaryBox.get(key);
+    if (archive == null || _recordRevision(current) != chapter.glossaryRevision) {
+      return false;
+    }
+    Iterable<(String, String, GlossaryStyle, String, bool)> bindings(
+      List<dynamic>? record,
+    ) => (record ?? const []).whereType<GlossaryEntry>().map((term) =>
+        (term.source, term.english, term.style, term.type, term.locked));
+    return !listEquals(bindings(archive).toList(), bindings(current).toList());
+  }
+
+  void _mergeArchivedTerms(
+    List<GlossaryEntry> terms,
+    Iterable<List<dynamic>> archives,
+  ) {
+    final occupied = terms.map((term) => term.source).toSet();
+    final candidates = <String, List<GlossaryEntry>>{};
+    for (final record in archives) {
+      for (final term in record.whereType<GlossaryEntry>()) {
+        if (!occupied.contains(term.source)) {
+          candidates.putIfAbsent(term.source, () => []).add(term);
+        }
+      }
+    }
+    final incoming = <GlossaryEntry>[];
+    for (final matching in candidates.values) {
+      final locked = matching.where((term) => term.locked).toList();
+      final pins = locked.map((term) => (term.pinKey, term.style, term.type)).toSet();
+      if (pins.length <= 1) {
+        incoming.addAll(locked.isEmpty ? matching : [locked.first]);
+      }
+    }
+    _mergeTerms(terms, incoming);
   }
 
   static int _recordRevision(List<dynamic>? record) =>
@@ -379,7 +482,7 @@ class StorageService {
         return chapter!.tocUrl;
       }
     }
-    return null;
+    return _compatibleContentsFor(url);
   }
 
   Chapter? getTranslation(String url, String source, String mode) {
@@ -433,6 +536,7 @@ class StorageService {
               lastReadAt: !chapter.hasBeenRead ? previous?.lastReadAt : null,
               scrollPosition: previous?.scrollPosition,
             ));
+        _rememberContents(chapter);
         return true;
       });
 
@@ -494,6 +598,7 @@ class StorageService {
           // A published chapter takes precedence over an older matching draft.
           debugPrint('ChapterFlow could not remove a published chapter draft.');
         }
+        _rememberContents(saved);
         return saved;
       });
 
@@ -527,8 +632,10 @@ class StorageService {
           if (entry.nextUrl != null) keep.add(entry.nextUrl!);
         }
         final stale = _chapterIds.difference(keep);
+        await _preserveAmbiguousContents();
         await _chaptersBox.deleteAll(stale);
         await _draftsBox.deleteAll(stale);
+        _indexContents();
       });
 
   Future<void> deleteSeries(String seriesKey) => _mutate(() async {
@@ -540,9 +647,11 @@ class StorageService {
           .where((chapter) => chapter.seriesKey == seriesKey).map((chapter) => chapter.id);
       final draftIds = _draftsBox.values
           .where((chapter) => chapter.seriesKey == seriesKey).map((chapter) => chapter.id);
+      await _preserveAmbiguousContents();
       await _chaptersBox.deleteAll(chapterIds.toList());
       await _draftsBox.deleteAll(draftIds.toList());
       await _glossaryBox.delete(seriesKey);
+      _indexContents();
     } finally {
       _deletingSeries.remove(seriesKey);
     }

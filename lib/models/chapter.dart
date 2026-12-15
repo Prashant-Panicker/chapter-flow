@@ -107,9 +107,31 @@ class Chapter {
     'app', 'home', 'api', 'content', 'library', 'latest', 'search', 'list',
   };
 
-  static String seriesKeyFor(String chapterUrl, {String? tocUrl}) {
+  static String seriesKeyFor(String chapterUrl, {String? tocUrl}) =>
+      _seriesKeyFor(chapterUrl, tocUrl, reconcileContents: true);
+
+  /// The path-first identity used before alternate routes shared Contents.
+  String get seriesKeyV3 =>
+      _seriesKeyFor(url, tocUrl, reconcileContents: false);
+
+  static String _seriesKeyFor(
+    String chapterUrl,
+    String? tocUrl, {
+    required bool reconcileContents,
+  }) {
     final chapter = webDocument(chapterUrl);
     if (chapter == null) return 'chapter:$chapterUrl';
+    final path = _chapterPathKey(chapter);
+    final toc = webLink(chapterUrl, tocUrl);
+    final contents = _contentsKey(chapterUrl, toc);
+    if (reconcileContents && path != null && contents != null &&
+        _compatibleWorkPaths(path, contents, toc!)) {
+      return contents;
+    }
+    return path ?? contents ?? 'chapter:${chapter.removeFragment()}';
+  }
+
+  static String? _chapterPathKey(Uri chapter) {
     final parts = _segments(chapter);
     if (!chapter.hasQuery) {
       final namedRoot = _namedSeriesRoot(parts);
@@ -135,8 +157,10 @@ class Chapter {
         }
       }
     }
+    return null;
+  }
 
-    final toc = webLink(chapterUrl, tocUrl);
+  static String? _contentsKey(String chapterUrl, String? toc) {
     if (toc != null && !isRequestedDocument(chapterUrl, toc)) {
       final uri = Uri.parse(toc);
       final tocParts = _segments(uri);
@@ -158,7 +182,41 @@ class Chapter {
         }
       }
     }
-    return 'chapter:${chapter.removeFragment()}';
+    return null;
+  }
+
+  static bool _compatibleWorkPaths(
+    String chapterKey,
+    String contentsKey,
+    String tocUrl,
+  ) {
+    if (chapterKey == contentsKey) return true;
+    if (!contentsKey.startsWith('path:')) return false;
+    final chapter = _segments(Uri.parse(chapterKey.substring(5)));
+    final contents = _segments(Uri.parse(contentsKey.substring(5)));
+    if (chapter.last != contents.last) return false;
+    final toc = _segments(Uri.parse(tocUrl));
+    if (toc.length != contents.length) {
+      final leaf = toc.last.toLowerCase().replaceFirst(RegExp(r'\.html?$'), '');
+      if (toc.length != contents.length + 1 || !_contentsRoutes.contains(leaf)) {
+        return false;
+      }
+    }
+    // Match an explicit work ID across recognized routes. Locale prefixes
+    // must agree when present, and generic routes supply no work ID.
+    List<String>? scope(List<String> parts) {
+      if (parts.length == 1) return const [];
+      final route = parts[parts.length - 2].toLowerCase();
+      if (!_seriesRoutes.contains(route) && !_chapterRoutes.contains(route)) {
+        return null;
+      }
+      return parts.sublist(0, parts.length - 2);
+    }
+    final chapterScope = scope(chapter);
+    final contentsScope = scope(contents);
+    return chapterScope != null && contentsScope != null &&
+        chapterScope.length == contentsScope.length &&
+        chapterScope.indexed.every((part) => contentsScope[part.$1] == part.$2);
   }
 
   static List<String> _segments(Uri uri) =>

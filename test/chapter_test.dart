@@ -80,6 +80,23 @@ void main() {
         Chapter.seriesKeyFor('$origin/east/chapter-003-storm'));
   });
 
+  test('matching scoped Contents reconcile alternate chapter routes', () {
+    const origin = 'https://novel.invalid';
+    const toc = '$origin/books/river/contents';
+    final first = Chapter.seriesKeyFor('$origin/books/river/first-light', tocUrl: toc);
+    final alternate = '$origin/read/river/chapter-after-midnight';
+    expect(Chapter.seriesKeyFor(alternate, tocUrl: toc), first);
+    expect(Chapter.seriesKeyFor(alternate, tocUrl: '/books/river/contents'), first);
+    expect(Chapter.seriesKeyFor('$origin/books/river/another-morning'), first);
+    expect(Chapter.seriesKeyFor('$origin/read/ocean/chapter-at-sea', tocUrl: toc),
+        isNot(first));
+    expect(Chapter.seriesKeyFor('$origin/en/read/river/chapter-at-dawn', tocUrl: toc),
+        isNot(first));
+    expect(Chapter.seriesKeyFor(alternate, tocUrl: '$origin/contents'), isNot(first));
+    expect(Chapter.seriesKeyFor(alternate, tocUrl: '$origin/books/river/login'),
+        isNot(first));
+  });
+
   test('generic chapter and contents routes do not establish a shared work', () {
     const origin = 'https://test.invalid';
     final first = Chapter.seriesKeyFor('$origin/fiction/chapter/7',

@@ -165,7 +165,7 @@ void main() {
     expect(ambiguousFirst.previousSeriesKey, unrelated.previousSeriesKey);
     await glossaries.put(ambiguousFirst.previousSeriesKey, [4, _old]);
     await Hive.box<List<dynamic>>('translation_recovery').put('series_keys_v2', [true]);
-    await Hive.box<List<dynamic>>('translation_recovery').delete('series_keys_v3');
+    await Hive.box<List<dynamic>>('translation_recovery').delete('series_keys_v4');
     await Hive.close();
     storage = StorageService.forTest();
     await storage.init(path: directory.path);
@@ -209,7 +209,7 @@ void main() {
     final recovery = Hive.box<List<dynamic>>('translation_recovery');
     await recovery.put('series_keys_v2', [true]);
     await recovery.put('rebuild', [chapter, [3, _locked]]);
-    await Hive.box<List<dynamic>>('translation_recovery').delete('series_keys_v3');
+    await Hive.box<List<dynamic>>('translation_recovery').delete('series_keys_v4');
     await Hive.close();
     storage = StorageService.forTest();
     await storage.init(path: directory.path);
@@ -217,6 +217,133 @@ void main() {
     expect(storage.glossaryRevision(chapter.seriesKey), 3);
     expect(storage.glossaryFor(chapter.seriesKey).single.locked, isTrue);
   });
+
+  test('saved alternate routes inherit a unique Contents link and delete together', () async {
+    const contents = 'books/river/contents';
+    final first = _scopedChapter('books/river/first-light', 'First', toc: contents);
+    final alternate = _scopedChapter(
+      'read/river/chapter-after-midnight', 'Alternate', toc: contents,
+    );
+    final missing = _scopedChapter('read/river/chapter-the-ferry', 'Missing link');
+    final other = _scopedChapter('books/ocean/start', 'Another novel');
+    final chapters = Hive.box<Chapter>('chapters');
+    for (final chapter in [first, alternate, missing, other]) {
+      await chapters.put(chapter.id, chapter);
+    }
+    await Hive.box<List<dynamic>>('glossaries').put(alternate.seriesKeyV3, [2, _locked]);
+    final recovery = Hive.box<List<dynamic>>('translation_recovery');
+    await recovery.put('series_keys_v3', [true]);
+    await recovery.delete('series_keys_v4');
+    await Hive.close();
+    storage = StorageService.forTest();
+    await storage.init(path: directory.path);
+
+    expect(storage.libraryEntries().map((chapter) => chapter.seriesKey),
+        unorderedEquals([first.seriesKey, other.seriesKey]));
+    expect(storage.getChapter(missing.id)?.seriesKey, first.seriesKey);
+    expect(storage.getChapter(missing.id)?.translatedText, missing.translatedText);
+    expect(storage.getChapter(missing.id)?.scrollPosition, missing.scrollPosition);
+    expect(storage.glossaryFor(first.seriesKey).single.english, _locked.english);
+    final extra = _scopedChapter('read/river/chapter-two-days-later', 'New chapter');
+    expect(storage.contentsFor(extra.id, extra.rawText, null), first.tocUrl);
+    await storage.deleteSeries(first.seriesKey);
+    expect(storage.getChapter(first.id), isNull);
+    expect(storage.getChapter(alternate.id), isNull);
+    expect(storage.getChapter(missing.id), isNull);
+    expect(storage.getChapter(other.id)?.translatedText, other.translatedText);
+    expect(storage.contentsFor(extra.id, extra.rawText, null), isNull);
+    expect(storage.glossaryFor(alternate.seriesKeyV3).single.english, _locked.english);
+  });
+
+  test('conflicting saved Contents do not guess an alias for a chapter', () async {
+    final a = _scopedChapter(
+      'read/river/chapter-dawn', 'A', toc: 'books/river/contents',
+    );
+    final b = _scopedChapter(
+      'read/river/chapter-dusk', 'B', toc: 'novels/river/contents',
+    );
+    final missing = _scopedChapter('read/river/chapter-noon', 'Uncertain');
+    for (final chapter in [a, b, missing]) {
+      final write = storage.beginTranslation(chapter.id, chapter.seriesKey);
+      await storage.publishTranslation(write, chapter, cancelled: () => false);
+      storage.endTranslation(write);
+    }
+    await Hive.close();
+    storage = StorageService.forTest();
+    await storage.init(path: directory.path);
+    expect(storage.contentsFor(missing.id, missing.rawText, null), isNull);
+    expect(storage.libraryEntries().map((chapter) => chapter.seriesKey),
+        unorderedEquals([a.seriesKey, b.seriesKey, missing.seriesKey]));
+    await storage.deleteSeries(a.seriesKey);
+    expect(storage.getChapter(b.id)?.translatedText, b.translatedText);
+    await Hive.close();
+    storage = StorageService.forTest();
+    await storage.init(path: directory.path);
+    expect(storage.contentsFor(missing.id, missing.rawText, null), isNull);
+    await storage.deleteSeries(b.seriesKey);
+    expect(storage.getChapter(missing.id)?.translatedText, missing.translatedText);
+  });
+
+  for (final fromV3 in [false, true]) {
+    final version = fromV3 ? 'v3' : 'v2';
+    test('equal revisions from $version cannot reuse other glossary output', () async {
+      const contents = 'books/river/contents';
+      final alreadyRead = _scopedChapter(
+        'books/river/chapter-1', 'Read with progress',
+      ).copyWith(glossaryRevision: 3);
+      final prefetched = _scopedChapter(
+        'books/river/chapter-2', 'From the other glossary', toc: contents,
+      ).copyWith(lastReadAt: DateTime.fromMillisecondsSinceEpoch(0), glossaryRevision: 3);
+      final draft = _scopedChapter(
+        'books/river/chapter-3', 'Stale first chunk', toc: contents,
+      ).copyWith(
+        glossaryRevision: 3,
+        completedSourceChunks: 1,
+        checkpointParts: ['Stale first chunk'],
+        checkpointVersion: Chapter.currentCheckpointVersion,
+      );
+      final chapters = Hive.box<Chapter>('chapters');
+      await chapters.put(alreadyRead.id, alreadyRead);
+      await chapters.put(prefetched.id, prefetched);
+      await Hive.box<Chapter>('chapter_drafts').put(draft.id, draft);
+      final glossaries = Hive.box<List<dynamic>>('glossaries');
+      final wrong = GlossaryEntry(
+        source: _locked.source, english: 'Different rendering',
+        type: _locked.type, style: _locked.style, locked: true,
+      );
+      await glossaries.put(alreadyRead.seriesKey, [3, _locked]);
+      await glossaries.put(prefetched.previousSeriesKey, [3, wrong]);
+      final recovery = Hive.box<List<dynamic>>('translation_recovery');
+      await recovery.put('series_keys_v2', [true]);
+      if (fromV3) await recovery.put('series_keys_v3', [true]);
+      await recovery.delete('series_keys_v4');
+      await Hive.close();
+      storage = StorageService.forTest();
+      await storage.init(path: directory.path);
+
+      final revision = storage.glossaryRevision(alreadyRead.seriesKey);
+      expect(revision, greaterThan(3));
+      expect(storage.glossaryFor(alreadyRead.seriesKey).single.english, _locked.english);
+      expect(storage.glossaryFor(prefetched.previousSeriesKey).single.english, wrong.english);
+      expect(storage.getTranslation(prefetched.id, prefetched.rawText, prefetched.translationMode), isNull);
+      expect(storage.getTranslation(draft.id, draft.rawText, draft.translationMode), isNull);
+      expect(storage.getChapter(alreadyRead.id)?.translatedText, alreadyRead.translatedText);
+      expect(storage.getChapter(alreadyRead.id)?.scrollPosition, alreadyRead.scrollPosition);
+      expect(Hive.box<Chapter>('chapters').get(prefetched.id)?.translatedText, prefetched.translatedText);
+      expect(Hive.box<Chapter>('chapter_drafts').get(draft.id)?.checkpointParts, draft.checkpointParts);
+
+      await Hive.close();
+      storage = StorageService.forTest();
+      await storage.init(path: directory.path);
+      expect(storage.glossaryRevision(alreadyRead.seriesKey), revision);
+      expect(storage.getChapter(prefetched.id), isNull);
+
+      final write = storage.beginTranslation(prefetched.id, prefetched.seriesKey);
+      final fresh = prefetched.copyWith(translatedText: 'Using the current glossary');
+      await storage.publishTranslation(write, fresh, cancelled: () => false);
+      expect(storage.getChapter(prefetched.id)?.translatedText, fresh.translatedText);
+    });
+  }
 
   test('progress and library deletion cannot be overwritten by a late job', () async {
     final full = _chapter('Original');
