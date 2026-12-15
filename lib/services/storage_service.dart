@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -99,23 +100,89 @@ class StorageService {
   }
 
   Future<void> _migrateSeriesKeys() async {
-    const marker = 'series_keys_v2';
+    const marker = 'series_keys_v3';
     if (_recoveryBox.containsKey(marker)) return;
+    final migrateLegacyTitles = !_recoveryBox.containsKey('series_keys_v2');
     final destinations = <String, Set<String>>{};
-    for (final chapter in _chaptersBox.values) {
-      destinations.putIfAbsent(chapter.legacySeriesKey, () => {}).add(chapter.seriesKey);
+    final previousKeys = <String, Set<String>>{};
+    final highestRevision = <String, int>{};
+    for (final box in [_chaptersBox, _draftsBox]) {
+      for (final chapter in box.values) {
+        final key = chapter.seriesKey;
+        final previous = chapter.previousSeriesKey;
+        destinations.putIfAbsent(previous, () => {}).add(key);
+        previousKeys.putIfAbsent(key, () => {}).add(previous);
+        highestRevision.update(key,
+            (revision) => max(revision, chapter.glossaryRevision),
+            ifAbsent: () => chapter.glossaryRevision);
+        if (migrateLegacyTitles) {
+          destinations.putIfAbsent(chapter.legacySeriesKey, () => {}).add(key);
+        }
+      }
     }
+
+    // A key that used to encompass multiple works stays archived. The
+    // migration never copies it into any of those works.
+    final imports = <String, Map<String, List<dynamic>>>{};
     for (final entry in destinations.entries) {
-      final old = _glossaryBox.get(entry.key);
-      // Keep ambiguous legacy terms on disk without assigning them to the
-      // wrong novel. Previously saved chapter text remains available.
-      if (old == null || entry.value.length != 1) continue;
+      if (entry.value.length != 1) continue;
       final key = entry.value.single;
-      if (!_glossaryBox.containsKey(key)) await _glossaryBox.put(key, old);
+      if (key == entry.key) continue;
+      final record = _glossaryBox.get(entry.key);
+      if (record == null) continue;
+      imports.putIfAbsent(key, () => {})[entry.key] = record;
+    }
+
+    for (final entry in imports.entries) {
+      final key = entry.key;
+      final current = _glossaryBox.get(key);
+      final records = entry.value;
+      if (current == null && records.length == 1 &&
+          previousKeys[key]?.length == 1 &&
+          previousKeys[key]?.single == records.keys.single) {
+        // The glossary and its checkpoints kept the same revision history.
+        await _glossaryBox.put(key, records.values.single);
+        continue;
+      }
+      final terms = current?.whereType<GlossaryEntry>().toList() ?? [];
+      final currentRevision = _recordRevision(current);
+      if (currentRevision > 0 && terms.isEmpty) continue;
+      final occupied = terms.map((term) => term.source).toSet();
+      final candidates = <String, List<GlossaryEntry>>{};
+      var revision = max(currentRevision, highestRevision[key] ?? 0);
+      for (final record in records.values) {
+        revision = max(revision, _recordRevision(record));
+        for (final term in record.whereType<GlossaryEntry>()) {
+          if (!occupied.contains(term.source)) {
+            candidates.putIfAbsent(term.source, () => []).add(term);
+          }
+        }
+      }
+      final incoming = <GlossaryEntry>[];
+      for (final matching in candidates.values) {
+        final locked = matching.where((term) => term.locked).toList();
+        final pins = locked
+            .map((term) => (term.pinKey, term.style, term.type))
+            .toSet();
+        if (pins.length <= 1) {
+          incoming.addAll(locked.isEmpty ? matching : [locked.first]);
+        }
+      }
+      final before = terms.length;
+      _mergeTerms(terms, incoming);
+      if (current != null && before == terms.length) continue;
+      // A merged glossary starts a new history. Old drafts remain on disk
+      // but cannot be mistaken for resumable work under the merged glossary.
+      await _glossaryBox.put(key, [revision + 1, ...terms]);
     }
     await _glossaryBox.flush();
     await _recoveryBox.put(marker, [true]);
   }
+
+  static int _recordRevision(List<dynamic>? record) =>
+      record != null && record.isNotEmpty && record.first is int
+          ? record.first as int
+          : 0;
 
   Future<T> _mutate<T>(Future<T> Function() action) {
     if (!_initialized) return action();
@@ -132,12 +199,15 @@ class StorageService {
   // Readers see the journal until both copies are durable. Startup replays it.
   List<dynamic>? get _pendingRebuild => _recoveryBox.get(_rebuildKey);
 
+  String _rebuildSeriesKey(List<dynamic> pending, Chapter chapter) =>
+      pending.length >= 3 ? pending[2] as String : chapter.previousSeriesKey;
+
   Future<void> _replayRebuild() async {
     final pending = _pendingRebuild;
     if (pending == null) return;
     final chapter = pending[0] as Chapter;
     final glossary = pending[1] as List<dynamic>;
-    await _glossaryBox.put(chapter.seriesKey, glossary);
+    await _glossaryBox.put(_rebuildSeriesKey(pending, chapter), glossary);
     await _chaptersBox.put(chapter.id, chapter);
     await _glossaryBox.flush();
     await _chaptersBox.flush();
@@ -147,16 +217,15 @@ class StorageService {
   List<dynamic> _glossaryRecord(String seriesKey) {
     if (!_initialized) return const [];
     final pending = _pendingRebuild;
-    if (pending != null && (pending[0] as Chapter).seriesKey == seriesKey) {
+    if (pending != null &&
+        _rebuildSeriesKey(pending, pending[0] as Chapter) == seriesKey) {
       return pending[1] as List<dynamic>;
     }
     return _glossaryBox.get(seriesKey) ?? const [];
   }
 
-  int glossaryRevision(String seriesKey) {
-    final record = _glossaryRecord(seriesKey);
-    return record.isNotEmpty && record.first is int ? record.first as int : 0;
-  }
+  int glossaryRevision(String seriesKey) =>
+      _recordRevision(_glossaryRecord(seriesKey));
 
   List<GlossaryEntry> glossaryFor(String seriesKey) =>
       _glossaryRecord(seriesKey).whereType<GlossaryEntry>().toList();
@@ -301,6 +370,18 @@ class StorageService {
     return draft != null && _isAvailable(draft) ? draft : null;
   }
 
+  /// Keep verified contents for an unchanged saved source when only the
+  /// current site template omits its contents link.
+  String? contentsFor(String url, String source, String? extracted) {
+    if (extracted != null || !_initialized) return extracted;
+    for (final chapter in [_published(url), _draftsBox.get(url)]) {
+      if (chapter?.rawText == source && chapter?.tocUrl != null) {
+        return chapter!.tocUrl;
+      }
+    }
+    return null;
+  }
+
   Chapter? getTranslation(String url, String source, String mode) {
     if (!_initialized) return null;
     final published = _published(url);
@@ -395,7 +476,8 @@ class StorageService {
         } else {
           await _recoveryBox.put(_rebuildKey, [
             saved,
-            [revision, ...rebuild.entries]
+            [revision, ...rebuild.entries],
+            saved.seriesKey,
           ]);
           await _recoveryBox.flush();
           try {
@@ -418,7 +500,7 @@ class StorageService {
   Set<String> get _chapterIds => {
         ..._chaptersBox.keys.cast<String>(),
         ..._draftsBox.keys.cast<String>(),
-        if (_pendingRebuild case [final Chapter chapter, _]) chapter.id,
+        if (_pendingRebuild case [final Chapter chapter, ...]) chapter.id,
       };
 
   List<Chapter> libraryEntries() {

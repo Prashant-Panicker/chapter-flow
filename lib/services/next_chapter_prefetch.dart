@@ -8,6 +8,7 @@ import 'js_result.dart';
 import 'storage_service.dart';
 import 'translation_service.dart';
 import 'web_navigation.dart';
+import 'web_view_settings.dart';
 
 class PrefetchPage {
   const PrefetchPage(this.url, this.data);
@@ -42,12 +43,12 @@ class NextChapterPrefetch {
   bool _loadingFinished = false;
 
   static bool canPrefetch(String source, String target) {
-    final a = webDocument(source);
-    final b = webDocument(target);
+    final a = networkWebDocument(source);
+    final b = networkWebDocument(target);
     return a != null &&
         b != null &&
         sameWebOrigin(a, b) &&
-        !isRequestedDocument(source, target) &&
+        !isChapterDestination(source, target) &&
         !b.hasFragment;
   }
 
@@ -90,8 +91,10 @@ class NextChapterPrefetch {
       _check();
       final body = (page.data['bodyText'] as String? ?? '').trim();
       if (!canPrefetch(sourceUrl, page.url) ||
-          !isRequestedDocument(targetUrl, page.url) ||
-          page.data['chapterEvidence'] == false ||
+          !allowsWebNavigation(page.url,
+              automaticTarget: targetUrl, chapterRedirect: true) ||
+          !matchesChapterDocument(page.url, page.url, page.data) ||
+          page.data['chapterEvidence'] != true ||
           body.length < 40 ||
           body == sourceText.trim()) {
         throw StateError('Next chapter could not be identified');
@@ -124,9 +127,10 @@ class NextChapterPrefetch {
         lastReadAt: existing?.lastReadAt ??
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         sourceDomain: uri.host,
-        prevUrl: page.data['prevUrl'] as String?,
-        nextUrl: page.data['nextUrl'] as String?,
-        tocUrl: page.data['tocUrl'] as String?,
+        prevUrl: webLink(page.url, page.data['prevUrl']),
+        nextUrl: webLink(page.url, page.data['nextUrl']),
+        tocUrl: storage.contentsFor(
+            page.url, body, webLink(page.url, page.data['tocUrl'])),
         translationMode: translationMode,
         checkpointVersion: Chapter.currentCheckpointVersion,
       );
@@ -221,33 +225,29 @@ class NextChapterPrefetch {
     var failed = false;
     final webView = HeadlessInAppWebView(
       initialUrlRequest: URLRequest(url: WebUri(targetUrl)),
-      initialSettings: InAppWebViewSettings(
-        userAgent:
-            'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 '
-            '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
-        javaScriptEnabled: true,
-        javaScriptCanOpenWindowsAutomatically: false,
-        cacheEnabled: true,
-        databaseEnabled: true,
-        domStorageEnabled: true,
-        thirdPartyCookiesEnabled: false,
-        mixedContentMode: MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
-        useShouldOverrideUrlLoading: true,
-        allowFileAccess: false,
-        javaScriptBridgeEnabled: false,
-        mediaPlaybackRequiresUserGesture: true,
-        allowFileAccessFromFileURLs: false,
-        allowUniversalAccessFromFileURLs: false,
-        geolocationEnabled: false,
-      ),
+      initialSettings: chapterWebViewSettings(userAgent: mobileChromeUserAgent),
       shouldOverrideUrlLoading: (_, navigation) async {
         if (navigation.isForMainFrame == true &&
-            !isRequestedDocument(
-                targetUrl, navigation.request.url?.toString())) {
+            !allowsWebNavigation(navigation.request.url?.toString(),
+                automaticTarget: targetUrl, chapterRedirect: true)) {
           failed = true;
           return NavigationActionPolicy.CANCEL;
         }
         return NavigationActionPolicy.ALLOW;
+      },
+      shouldInterceptRequest: (_, request) async {
+        final response = blockAutomaticRequest(request,
+            target: targetUrl, chapterRedirect: true);
+        if (response != null) failed = true;
+        return response;
+      },
+      onLoadStart: (controller, url) async {
+        if (url?.toString() == 'about:blank') return;
+        if (!allowsWebNavigation(url?.toString(),
+            automaticTarget: targetUrl, chapterRedirect: true)) {
+          failed = true;
+          await controller.stopLoading();
+        }
       },
       onReceivedHttpError: (_, request, __) {
         if (request.isForMainFrame == true) failed = true;
@@ -282,23 +282,27 @@ class NextChapterPrefetch {
       if (failed()) throw StateError('Next chapter could not be loaded');
       final url = (await controller.getUrl())?.toString();
       if (url == null ||
-          !isRequestedDocument(targetUrl, url) ||
+          !allowsWebNavigation(url,
+              automaticTarget: targetUrl, chapterRedirect: true) ||
           (await controller.getProgress() ?? 0) < 100) {
         continue;
       }
       final pageState = parseExtractResult(await controller.evaluateJavascript(
         source: kPageStateJs,
       ));
-      if (!canExtractPage(pageState)) {
+      _check();
+      if (_loadingFinished || failed() ||
+          !isRequestedDocument(url, pageState['url']) ||
+          !canExtractPage(pageState)) {
         throw StateError('Site verification required');
       }
       final data = parseExtractResult(await controller.evaluateJavascript(
         source: kExtractChapterJs,
       ));
       final afterUrl = (await controller.getUrl())?.toString();
-      if (failed() ||
-          !isRequestedDocument(url, afterUrl) ||
-          !isRequestedDocument(url, data['url']) ||
+      _check();
+      if (_loadingFinished || failed() ||
+          !matchesChapterDocument(url, afterUrl, data) ||
           data['chapterEvidence'] != true) {
         previousBody = null;
         continue;

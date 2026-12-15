@@ -256,6 +256,8 @@ const String kExtractChapterJs = r"""
   return JSON.stringify({
     url: document.location.href,
     bodyText: bodyText,
+    accountPage: Boolean(document.querySelector('input[type="password"]')),
+    responseStatus: (performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0,
     chapterEvidence: chapterBody || Boolean(findChapterNumber()) ||
       Boolean(document.querySelector('#chapter-title, .chapter-title, .chapter_title')),
     pageTitle: document.title || '',
@@ -304,6 +306,7 @@ const String kPageStateJs = r"""
 
     var text = document.body ? (document.body.innerText || '').trim() : '';
     return JSON.stringify({
+      url: document.location.href,
       challenge: challenge,
       accountPage: Boolean(document.querySelector('input[type="password"]')),
       responseStatus: (performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0,

@@ -6,6 +6,7 @@ import '../services/extraction_js.dart';
 import '../services/js_result.dart';
 import '../services/storage_service.dart';
 import '../services/web_navigation.dart';
+import '../services/web_view_settings.dart';
 import '../theme/app_theme.dart';
 import 'reader_screen.dart';
 
@@ -35,9 +36,51 @@ class _BrowserScreenState extends State<BrowserScreen> {
   String? _pendingError;
   String? _failedMainFrameUrl;
 
-  static const _mobileChromeUA =
-      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+  String? _automaticTarget;
+  bool _chapterRedirect = false;
+  int _documentVersion = 0;
+
+  bool _allows(String? url) => allowsWebNavigation(
+        url,
+        automaticTarget: _automaticTarget,
+        chapterRedirect: _chapterRedirect,
+      );
+
+  void _startManualNavigation() {
+    _automaticTarget = null;
+    _chapterRedirect = false;
+    _documentVersion++;
+  }
+
+  void _acceptBrowserGesture(String? url, {
+    required bool? hasGesture,
+    required bool? isRedirect,
+  }) {
+    if (_automaticTarget != null &&
+        hasGesture == true &&
+        isRedirect != true &&
+        networkWebDocument(url) != null &&
+        mounted && ModalRoute.of(context)?.isCurrent == true) {
+      _startManualNavigation();
+    }
+  }
+
+  Future<void> _loadAutomaticPage(String url, {required bool chapter}) async {
+    final controller = _controller;
+    if (controller == null || networkWebDocument(url) == null) {
+      throw StateError('Reader page could not be opened');
+    }
+    _automaticTarget = url;
+    _chapterRedirect = chapter;
+    _documentVersion++;
+    await controller.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
+  }
+
+  Future<void> _reload() async {
+    if (networkWebDocument(_currentUrl) == null) return;
+    _startManualNavigation();
+    await _controller?.reload();
+  }
 
   @override
   void initState() {
@@ -60,10 +103,11 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final controller = _controller;
     if (target == null || controller == null) return;
     browserNavigationUrl.value = null;
-    if (webDocument(target) == null) {
+    if (networkWebDocument(target) == null) {
       _showSnack('Could not open chapter in Browser.');
       return;
     }
+    _startManualNavigation();
     try {
       await controller.loadUrl(
         urlRequest: URLRequest(url: WebUri(target)),
@@ -77,7 +121,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final last = await StorageService.instance.getLastUrl();
     if (!mounted) return;
     setState(() {
-      _startUrl = webDocument(last)?.toString() ?? 'about:blank';
+      _startUrl = networkWebDocument(last)?.toString() ?? 'about:blank';
       _currentUrl = _startUrl;
       _addressController.text = _startUrl == 'about:blank' ? '' : _startUrl;
       _startUrlReady = true;
@@ -103,22 +147,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
   }
 
   Future<void> _go(String input) async {
-    var url = input.trim();
-    if (url.isEmpty) return;
-    final hostWithPort = RegExp(r'^[^:/]+\.[^:/]+:\d+(?:/|$)').hasMatch(url);
-    if (Uri.tryParse(url)?.hasScheme != true || hostWithPort) {
-      if (url.contains('.') && !url.contains(' ')) {
-        url = 'https://$url';
-      } else {
-        url = 'https://www.google.com/search?q=${Uri.encodeComponent(url)}';
-      }
-    }
-    if (webDocument(url) == null) {
-      _showSnack('Enter a valid web address.');
+    if (input.trim().isEmpty) return;
+    final url = browserAddress(input);
+    if (url == null) {
+      _showSnack('Enter a valid HTTPS address.');
       return;
     }
+    _startManualNavigation();
     try {
-      await _controller?.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
+      await _controller?.loadUrl(
+        urlRequest: URLRequest(url: WebUri(url.toString())),
+      );
     } catch (_) {
       _showSnack('Could not open address.');
     }
@@ -128,12 +167,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final controller = _controller;
     if (controller == null || _loading || _extracting) return;
     setState(() => _extracting = true);
+    final version = _documentVersion;
     try {
       final extractionUrl = (await controller.getUrl())?.toString();
-      if (extractionUrl == null || webDocument(extractionUrl) == null) return;
+      if (extractionUrl == null || !_allows(extractionUrl)) return;
       final pageState = parseExtractResult(
         await controller.evaluateJavascript(source: kPageStateJs),
       );
+      if (!mounted || version != _documentVersion ||
+          !isRequestedDocument(extractionUrl, pageState['url'])) {
+        return;
+      }
       if (pageState['challenge'] == true) {
         _showSnack('Complete the site verification before opening Reader.');
         return;
@@ -146,22 +190,20 @@ class _BrowserScreenState extends State<BrowserScreen> {
           await controller.evaluateJavascript(source: kExtractChapterJs);
       final currentUrl = (await controller.getUrl())?.toString();
       final data = parseExtractResult(raw);
-      if (!isRequestedDocument(extractionUrl, currentUrl) ||
-          !isRequestedDocument(extractionUrl, data['url']) ||
+      if (!mounted || version != _documentVersion ||
+          !matchesChapterDocument(extractionUrl, currentUrl, data) ||
           _pageFailed(extractionUrl)) {
         _showSnack('Page changed. Try again.');
         return;
       }
       final bodyText = (data['bodyText'] as String? ?? '').trim();
 
-      if (bodyText.length < 40) {
+      if (bodyText.length < 40 || data['chapterEvidence'] != true) {
         _showSnack(
           'No chapter text found.',
         );
         return;
       }
-
-      await StorageService.instance.setLastUrl(extractionUrl);
 
       if (!mounted) return;
       await Navigator.of(context).push(
@@ -178,6 +220,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
             tocUrl: webLink(extractionUrl, data['tocUrl']),
             webViewController: controller,
             pageFailed: _pageFailed,
+            loadAutomaticPage: _loadAutomaticPage,
           ),
         ),
       );
@@ -201,7 +244,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
           action: withRetry
               ? SnackBarAction(
                   label: 'Retry',
-                  onPressed: () => _controller?.reload(),
+                  onPressed: _reload,
                 )
               : null,
         ),
@@ -242,6 +285,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
       onPopInvokedWithResult: (didPop, result) async {
         if (didPop) return;
         if (rootTabIndex.value == 0 && _canGoBack) {
+          _startManualNavigation();
           await _controller?.goBack();
           await _updateNav();
         }
@@ -330,6 +374,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
             ),
             onPressed: _canGoBack
                 ? () async {
+                    _startManualNavigation();
                     await _controller?.goBack();
                     await _updateNav();
                   }
@@ -344,6 +389,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
             ),
             onPressed: _canGoForward
                 ? () async {
+                    _startManualNavigation();
                     await _controller?.goForward();
                     await _updateNav();
                   }
@@ -352,7 +398,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
           IconButton(
             tooltip: 'Reload',
             icon: const Icon(Icons.refresh_rounded, size: 20),
-            onPressed: () => _controller?.reload(),
+            onPressed: _reload,
           ),
         ],
       ),
@@ -374,67 +420,108 @@ class _BrowserScreenState extends State<BrowserScreen> {
             child: !_startUrlReady
                 ? const Center(child: CircularProgressIndicator())
                 : InAppWebView(
-                      initialUrlRequest: URLRequest(url: WebUri(_startUrl)),
-                      initialSettings: InAppWebViewSettings(
-                        userAgent: _mobileChromeUA,
-                        javaScriptEnabled: true,
-                        javaScriptCanOpenWindowsAutomatically: false,
-                        cacheEnabled: true,
-                        cacheMode: CacheMode.LOAD_DEFAULT,
-                        databaseEnabled: true,
-                        domStorageEnabled: true,
-                        hardwareAcceleration: true,
-                        mixedContentMode:
-                            MixedContentMode.MIXED_CONTENT_COMPATIBILITY_MODE,
-                        thirdPartyCookiesEnabled: true,
-                        supportZoom: true,
-                        mediaPlaybackRequiresUserGesture: true,
-                        allowFileAccessFromFileURLs: false,
-                        allowUniversalAccessFromFileURLs: false,
-                        geolocationEnabled: false,
-                      ),
+                      initialUrlRequest: networkWebDocument(_startUrl) == null
+                          ? null : URLRequest(url: WebUri(_startUrl)),
+                      initialSettings: chapterWebViewSettings(
+                          userAgent: mobileChromeUserAgent),
+                      shouldOverrideUrlLoading: (_, action) async {
+                        if (!action.isForMainFrame) {
+                          return NavigationActionPolicy.ALLOW;
+                        }
+                        final url = action.request.url?.toString();
+                        _acceptBrowserGesture(url,
+                            hasGesture: action.hasGesture,
+                            isRedirect: action.isRedirect);
+                        return _allows(url)
+                            ? NavigationActionPolicy.ALLOW
+                            : NavigationActionPolicy.CANCEL;
+                      },
+                      shouldInterceptRequest: (_, request) async {
+                        if (request.isForMainFrame == true) {
+                          _acceptBrowserGesture(request.url.toString(),
+                              hasGesture: request.hasGesture,
+                              isRedirect: request.isRedirect);
+                        }
+                        return blockAutomaticRequest(request,
+                            target: _automaticTarget,
+                            chapterRedirect: _chapterRedirect);
+                      },
                       onWebViewCreated: (controller) {
                         _controller = controller;
                         _loadRequestedUrl();
                       },
-                      onLoadStart: (controller, url) {
+                      onLoadStart: (controller, url) async {
                         if (!mounted) return;
+                        final value = url?.toString();
+                        if (value == 'about:blank' && _currentUrl == value) return;
+                        final version = ++_documentVersion;
+                        if (value == null || !_allows(value)) {
+                          final actual = (await controller.getUrl())?.toString();
+                          if (!mounted || version != _documentVersion) return;
+                          if (value != null && isRequestedDocument(value, actual)) {
+                            await controller.stopLoading();
+                          }
+                          if (mounted && version == _documentVersion) {
+                            setState(() => _loading = false);
+                          }
+                          return;
+                        }
                         _pendingError = null;
+                        _failedMainFrameUrl = null;
                         ScaffoldMessenger.of(context).removeCurrentSnackBar();
                         setState(() {
                           _loading = true;
-                          if (url != null) {
-                            _currentUrl = url.toString();
-                            _updateAddressBar(_currentUrl);
-                          }
+                          _currentUrl = value;
+                          _updateAddressBar(value);
                         });
                       },
                       onProgressChanged: (controller, progress) {
-                        _progress.value = progress / 100;
+                        if (mounted) _progress.value = progress / 100;
                       },
                       onLoadStop: (controller, url) async {
                         if (!mounted) return;
+                        final version = _documentVersion;
+                        final value = url?.toString();
+                        final current = (await controller.getUrl())?.toString();
+                        if (!mounted || version != _documentVersion ||
+                            value == null || !_allows(value) ||
+                            !isRequestedDocument(value, current)) {
+                          return;
+                        }
                         setState(() {
                           _loading = false;
-                          if (url != null) {
-                            _currentUrl = url.toString();
-                            _updateAddressBar(_currentUrl);
-                          }
+                          _currentUrl = value;
+                          _updateAddressBar(value);
                         });
-                        await StorageService.instance.setLastUrl(_currentUrl);
-                        await _updateNav();
-                        await _resolvePendingError(controller);
-                      },
-                      onUpdateVisitedHistory: (controller, url, isReload) {
-                        if (!mounted) return;
-                        if (url != null) {
-                          setState(() {
-                            _currentUrl = url.toString();
-                            _updateAddressBar(_currentUrl);
-                          });
-                          StorageService.instance.setLastUrl(_currentUrl);
+                        if (!_pageFailed(value)) {
+                          await StorageService.instance.setLastUrl(value);
                         }
-                        _updateNav();
+                        if (!mounted || version != _documentVersion) return;
+                        await _updateNav();
+                        if (mounted && version == _documentVersion) {
+                          await _resolvePendingError(controller);
+                        }
+                      },
+                      onUpdateVisitedHistory: (controller, url, isReload) async {
+                        final value = url?.toString();
+                        if (!mounted || value == null || !_allows(value)) return;
+                        final version = _documentVersion;
+                        final current = (await controller.getUrl())?.toString();
+                        if (!mounted || version != _documentVersion ||
+                            !isRequestedDocument(value, current)) {
+                          return;
+                        }
+                        if (!_loading && value != _currentUrl) {
+                          _documentVersion++;
+                          setState(() {
+                            _currentUrl = value;
+                            _updateAddressBar(value);
+                          });
+                          if (!_pageFailed(value)) {
+                            await StorageService.instance.setLastUrl(value);
+                          }
+                        }
+                        await _updateNav();
                       },
                       onReceivedError: (controller, request, error) {
                         if (!mounted) return;
@@ -447,6 +534,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                           return;
                         }
                         setState(() => _loading = false);
+                        _failedMainFrameUrl = request.url.toString();
                         _pendingError = 'Page failed to load.';
                       },
                       onReceivedHttpError: (controller, request, response) {
@@ -456,6 +544,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                           return;
                         }
                         setState(() => _loading = false);
+                        _failedMainFrameUrl = request.url.toString();
                         _pendingError = 'Page error ($code).';
                       },
                     ),

@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'js_result.dart';
 import 'web_navigation.dart';
+import 'web_view_settings.dart';
 
 class TocEntry {
   const TocEntry(this.url, this.original, {this.english});
@@ -211,7 +212,7 @@ class TocLoader {
   }
 
   Future<TocPage> load(String url) async {
-    if (webDocument(url) == null) {
+    if (networkWebDocument(url) == null) {
       throw ArgumentError('Invalid contents address');
     }
     if (_cancelled.isCompleted) throw StateError('Contents load cancelled');
@@ -219,28 +220,26 @@ class TocLoader {
     var failed = false;
     final web = HeadlessInAppWebView(
       initialUrlRequest: URLRequest(url: WebUri(url)),
-      initialSettings: InAppWebViewSettings(
-        javaScriptEnabled: true,
-        javaScriptCanOpenWindowsAutomatically: false,
-        cacheEnabled: true,
-        domStorageEnabled: true,
-        thirdPartyCookiesEnabled: false,
-        mixedContentMode: MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
-        useShouldOverrideUrlLoading: true,
-        mediaPlaybackRequiresUserGesture: true,
-        allowFileAccess: false,
-        javaScriptBridgeEnabled: false,
-        allowFileAccessFromFileURLs: false,
-        allowUniversalAccessFromFileURLs: false,
-        geolocationEnabled: false,
-      ),
+      initialSettings: chapterWebViewSettings(),
       shouldOverrideUrlLoading: (_, navigation) async {
         if (navigation.isForMainFrame == true &&
-            !isRequestedDocument(url, navigation.request.url?.toString())) {
+            !allowsWebNavigation(navigation.request.url?.toString(), automaticTarget: url)) {
           failed = true;
           return NavigationActionPolicy.CANCEL;
         }
         return NavigationActionPolicy.ALLOW;
+      },
+      shouldInterceptRequest: (_, request) async {
+        final response = blockAutomaticRequest(request, target: url);
+        if (response != null) failed = true;
+        return response;
+      },
+      onLoadStart: (controller, actual) async {
+        if (actual?.toString() == 'about:blank') return;
+        if (!allowsWebNavigation(actual?.toString(), automaticTarget: url)) {
+          failed = true;
+          await controller.stopLoading();
+        }
       },
       onReceivedHttpError: (_, request, __) {
         if (request.isForMainFrame == true) failed = true;

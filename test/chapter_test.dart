@@ -66,6 +66,31 @@ void main() {
       Chapter.seriesKeyFor('https://test.invalid/books/first/chapter/4'));
   });
 
+  test('a scoped work keeps its identity across descriptive chapter URLs', () {
+    const origin = 'https://test.invalid';
+    final first = Chapter.seriesKeyFor('$origin/novels/east/the-arrival');
+    final second = Chapter.seriesKeyFor('$origin/novels/east/open-water',
+        tocUrl: '$origin/novels/east/contents/');
+    final flat = Chapter.seriesKeyFor('$origin/read/892',
+        tocUrl: '$origin/novels/east/toc');
+    expect(first, second);
+    expect(first, flat);
+    expect(first, isNot(Chapter.seriesKeyFor('$origin/novels/west/the-arrival')));
+    expect(Chapter.seriesKeyFor('$origin/east/chapter-002-late-ferry'),
+        Chapter.seriesKeyFor('$origin/east/chapter-003-storm'));
+  });
+
+  test('generic chapter and contents routes do not establish a shared work', () {
+    const origin = 'https://test.invalid';
+    final first = Chapter.seriesKeyFor('$origin/fiction/chapter/7',
+        tocUrl: '$origin/contents');
+    final second = Chapter.seriesKeyFor('$origin/fiction/chapter/8',
+        tocUrl: '$origin/contents');
+    expect(first, isNot(second));
+    expect(Chapter.seriesKeyFor('$origin/read/31'),
+        isNot(Chapter.seriesKeyFor('$origin/read/32')));
+  });
+
   test('new cache metadata survives a Hive disk round trip', () async {
     final directory =
         await Directory.systemTemp.createTemp('chapterflow-test-');

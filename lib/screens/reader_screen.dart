@@ -36,6 +36,7 @@ class ReaderScreen extends StatefulWidget {
     required this.bodyText,
     required this.webViewController,
     this.pageFailed,
+    this.loadAutomaticPage,
     this.bookTitle,
     this.chapterTitle,
     this.chapterNumber,
@@ -58,6 +59,8 @@ class ReaderScreen extends StatefulWidget {
   final String? tocUrl;
   final InAppWebViewController webViewController;
   final bool Function(String url)? pageFailed;
+  final Future<void> Function(String url, {required bool chapter})?
+      loadAutomaticPage;
   final Future<TranslationService?> Function()? translatorBuilder;
   final PrefetchPageLoader? prefetchPageLoader;
   final BackgroundProcessing? backgroundProcessing;
@@ -189,7 +192,8 @@ class _ReaderScreenState extends State<ReaderScreen>
         : widget.chapterNumber!.trim();
     _prevUrl = widget.prevUrl;
     _nextUrl = widget.nextUrl;
-    _tocUrl = widget.tocUrl;
+    _tocUrl = StorageService.instance.contentsFor(
+        _url, _rawText, webLink(_url, widget.tocUrl));
     _loadPrefsAndMaybeTranslate();
   }
 
@@ -578,9 +582,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     _deferredBrowserUrl = null;
     final sync = () async {
       try {
-        await widget.webViewController.loadUrl(
-          urlRequest: URLRequest(url: WebUri(target)),
-        );
+        await _loadAutomaticPage(target, chapter: true);
       } catch (_) {
         // The saved translation is still usable.
       }
@@ -788,24 +790,38 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
+  Future<void> _loadAutomaticPage(String url, {required bool chapter}) {
+    final target = networkWebDocument(url);
+    if (target == null) throw ArgumentError.value(url, 'url');
+    final load = widget.loadAutomaticPage;
+    return load != null
+        ? load(url, chapter: chapter)
+        : widget.webViewController.loadUrl(
+            urlRequest: URLRequest(url: WebUri(url)),
+          );
+  }
+
   Future<void> _navigate(String targetUrl) async {
     if (_busy || _translating) return;
     final target = webLink(_url, targetUrl);
-    if (target == null || isRequestedDocument(_url, target)) return;
-    targetUrl = target;
+    if (target == null || networkWebDocument(target) == null ||
+        isChapterDestination(_url, target)) {
+      return;
+    }
     final navigation = Object();
     _navigation = navigation;
     _persistProgress();
     _titleResolutionId++;
     _titleTranslator?.cancel();
     setState(() => _busy = true);
-    await NarrationController.instance.stopSession();
-    if (!mounted) return;
-    await _syncBrowserOnReturn();
-    if (!mounted) return;
+    var adopted = false;
     try {
+      await NarrationController.instance.stopSession();
+      if (!mounted) return;
+      await _syncBrowserOnReturn();
+      if (!mounted) return;
       final pending = _prefetchJob;
-      if (pending != null && pending.targetUrl == targetUrl) {
+      if (pending != null && pending.targetUrl == target) {
         // Join the existing job instead of paying for a duplicate request.
         final chapter = await _prefetchFuture;
         if (!mounted) return;
@@ -821,13 +837,14 @@ class _ReaderScreenState extends State<ReaderScreen>
       } else {
         _cancelNextPrefetch();
       }
-      final previousUrl =
-          (await widget.webViewController.getUrl())?.toString() ?? _url;
-      await widget.webViewController.loadUrl(
-        urlRequest: URLRequest(url: WebUri(targetUrl)),
-      ).timeout(const Duration(seconds: 10));
-      await _waitForLoadThenExtract(
-        targetUrl,
+      final previousUrl = (await widget.webViewController.getUrl()
+              .timeout(const Duration(seconds: 10)))
+          ?.toString() ?? _url;
+      if (!mounted) return;
+      await _loadAutomaticPage(target, chapter: true)
+          .timeout(const Duration(seconds: 10));
+      adopted = await _waitForLoadThenExtract(
+        target,
         previousUrl: previousUrl,
         navigation: navigation,
       ).timeout(const Duration(seconds: 35));
@@ -837,9 +854,25 @@ class _ReaderScreenState extends State<ReaderScreen>
     } finally {
       if (identical(_navigation, navigation)) _navigation = null;
     }
+
+    if (!adopted || !mounted) return;
+    if (_continuousEnabled && !_translationComplete) {
+      await _startTranslation(keepCheckpoint: true);
+      return;
+    }
+    if (_translationComplete) {
+      try {
+        await StorageService.instance.touchLastRead(_url);
+      } catch (_) {
+        _showSnack('Could not update reading progress.');
+      }
+    }
+    if (!mounted) return;
+    _scheduleNextPrefetch();
+    _resolveEnglishTitles();
   }
 
-  Future<void> _waitForLoadThenExtract(
+  Future<bool> _waitForLoadThenExtract(
     String targetUrl, {
     required String previousUrl,
     required Object navigation,
@@ -848,21 +881,26 @@ class _ReaderScreenState extends State<ReaderScreen>
     String? lastBody;
     String? lastUrl;
     for (var attempt = 0; attempt < 75; attempt++) {
-      await Future.delayed(const Duration(milliseconds: 400));
-      if (!isCurrent()) return;
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      if (!isCurrent()) return false;
       try {
-        final currentUrl =
-            (await widget.webViewController.getUrl())?.toString();
-        final progress = await widget.webViewController.getProgress() ?? 0;
-        if (currentUrl == null || currentUrl == previousUrl || progress < 100) {
+        final controller = widget.webViewController;
+        final currentUrl = (await controller.getUrl())?.toString();
+        final progress = await controller.getProgress() ?? 0;
+        if (!isCurrent()) return false;
+        if (currentUrl == null ||
+            isRequestedDocument(previousUrl, currentUrl) || progress < 100) {
           continue;
         }
-        if (!isRequestedDocument(targetUrl, currentUrl)) break;
+        if (!allowsWebNavigation(currentUrl,
+            automaticTarget: targetUrl, chapterRedirect: true)) {
+          break;
+        }
         final pageState = parseExtractResult(
-          await widget.webViewController.evaluateJavascript(
-            source: kPageStateJs,
-          ),
+          await controller.evaluateJavascript(source: kPageStateJs),
         );
+        if (!isCurrent()) return false;
+        if (!isRequestedDocument(currentUrl, pageState['url'])) break;
         if (pageState['challenge'] == true) {
           _showSnack(
             'Complete the site verification in Browser, then open Reader.',
@@ -870,20 +908,18 @@ class _ReaderScreenState extends State<ReaderScreen>
           if (mounted && identical(_navigation, navigation)) {
             Navigator.of(context).pop();
           }
-          return;
+          return false;
         }
         if (!canExtractPage(pageState) ||
             widget.pageFailed?.call(currentUrl) == true) {
           break;
         }
-        final raw = await widget.webViewController.evaluateJavascript(
-          source: kExtractChapterJs,
+        final data = parseExtractResult(
+          await controller.evaluateJavascript(source: kExtractChapterJs),
         );
-        final data = parseExtractResult(raw);
-        final afterUrl = (await widget.webViewController.getUrl())?.toString();
-        if (!isCurrent()) return;
-        if (!isRequestedDocument(targetUrl, afterUrl) ||
-            !isRequestedDocument(targetUrl, data['url']) ||
+        final afterUrl = (await controller.getUrl())?.toString();
+        if (!isCurrent()) return false;
+        if (!matchesChapterDocument(currentUrl, afterUrl, data) ||
             widget.pageFailed?.call(currentUrl) == true) {
           break;
         }
@@ -894,6 +930,7 @@ class _ReaderScreenState extends State<ReaderScreen>
           lastUrl = currentUrl;
           continue;
         }
+        if (bodyText == _rawText.trim()) break;
         if (bodyText.length >= 40) {
           final bookTitle = _normalizeBookTitle(
             data['bookTitle'] as String?,
@@ -904,8 +941,11 @@ class _ReaderScreenState extends State<ReaderScreen>
               (await StorageService.instance.getTranslationMode()).name;
           final settledUrl =
               (await widget.webViewController.getUrl())?.toString();
-          if (!isCurrent()) return;
-          if (!isRequestedDocument(targetUrl, settledUrl)) break;
+          if (!isCurrent()) return false;
+          if (!isRequestedDocument(currentUrl, settledUrl) ||
+              widget.pageFailed?.call(currentUrl) == true) {
+            break;
+          }
           final reusableChapter = StorageService.instance
               .getTranslation(currentUrl, bodyText, mode);
           final savedParts = reusableChapter?.checkpointParts;
@@ -921,7 +961,8 @@ class _ReaderScreenState extends State<ReaderScreen>
             if (_chapterNumber?.isEmpty ?? true) _chapterNumber = null;
             _prevUrl = webLink(currentUrl, data['prevUrl']);
             _nextUrl = webLink(currentUrl, data['nextUrl']);
-            _tocUrl = webLink(currentUrl, data['tocUrl']);
+            _tocUrl = StorageService.instance.contentsFor(
+                currentUrl, bodyText, webLink(currentUrl, data['tocUrl']));
             _sourceChapterTitle = _normalizeChapterTitle(
               data['chapterTitle'] as String?,
             );
@@ -946,24 +987,17 @@ class _ReaderScreenState extends State<ReaderScreen>
             _glossaryReady = false;
           });
           _restoreProgress(reusableChapter?.scrollPosition ?? 0);
-          if (_continuousEnabled &&
-              (reusableChapter == null || !reusableChapter.isFullyTranslated)) {
-            await _startTranslation(keepCheckpoint: true);
-          } else {
-            if (reusableChapter?.isFullyTranslated == true) {
-              unawaited(StorageService.instance.touchLastRead(currentUrl));
-            }
-            _scheduleNextPrefetch();
-            _resolveEnglishTitles();
-          }
-          return;
+          return true;
         }
-      } catch (_) {}
+      } catch (_) {
+        if (!isCurrent()) return false;
+      }
     }
     if (isCurrent()) {
       setState(() => _busy = false);
       _showSnack('Chapter not found.');
     }
+    return false;
   }
 
   Future<void> _openToc() async {
@@ -986,9 +1020,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     await _browserSync;
     if (!mounted) return;
     try {
-      await widget.webViewController.loadUrl(
-        urlRequest: URLRequest(url: WebUri(url)),
-      );
+      await _loadAutomaticPage(url, chapter: false);
       if (mounted) Navigator.of(context).pop();
     } catch (_) {
       _showSnack('TOC failed to open.');

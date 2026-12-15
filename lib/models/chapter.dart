@@ -91,7 +91,105 @@ class Chapter {
               completedSourceChunks > 0 &&
               checkpointParts?.length == completedSourceChunks));
 
+  static const _seriesRoutes = {
+    'book', 'books', 'novel', 'novels', 'series', 'story', 'stories', 'fiction',
+  };
+  static const _chapterRoutes = {
+    'chapter', 'chapters', 'read', 'reader', 'episode', 'episodes',
+    'chapter-list', 'chapterlist', 'ch',
+  };
+  static const _contentsRoutes = {
+    'toc', 'contents', 'catalog', 'index', 'table-of-contents',
+  };
+  static final _genericSeriesSegments = {
+    ..._seriesRoutes, ..._chapterRoutes, ..._contentsRoutes,
+    'en', 'cn', 'zh', 'ja', 'ko', 'eng', 'm', 'mobile', 'web',
+    'app', 'home', 'api', 'content', 'library', 'latest', 'search', 'list',
+  };
+
   static String seriesKeyFor(String chapterUrl, {String? tocUrl}) {
+    final chapter = webDocument(chapterUrl);
+    if (chapter == null) return 'chapter:$chapterUrl';
+    final parts = _segments(chapter);
+    if (!chapter.hasQuery) {
+      final namedRoot = _namedSeriesRoot(parts);
+      if (namedRoot != null && namedRoot < parts.length) {
+        return _pathKey(chapter, parts.take(namedRoot));
+      }
+      if (parts.length > 1) {
+        final parent = parts[parts.length - 2].toLowerCase();
+        final explicitChapterDirectory = _chapterRoutes.contains(parent);
+        final leaf = parts.last;
+        final numbered = RegExp(
+          r'^\d+(?:\.\d+)?(?:\.(?:html?|aspx?))?$',
+          caseSensitive: false,
+        ).hasMatch(leaf);
+        final chapterSlug = RegExp(
+          r'^(?:chapter|ch|episode)(?:[-_][\w-]+|\d+(?:[._-][\w-]+)*)(?:\.html?)?$',
+          caseSensitive: false,
+        ).hasMatch(leaf);
+        final path = parts.take(parts.length - (explicitChapterDirectory ? 2 : 1));
+        if ((explicitChapterDirectory || numbered || chapterSlug) &&
+            path.isNotEmpty && _specificSeriesSegment(path.last)) {
+          return _pathKey(chapter, path);
+        }
+      }
+    }
+
+    final toc = webLink(chapterUrl, tocUrl);
+    if (toc != null && !isRequestedDocument(chapterUrl, toc)) {
+      final uri = Uri.parse(toc);
+      final tocParts = _segments(uri);
+      final namedRoot = _namedSeriesRoot(tocParts);
+      if (!uri.hasQuery && namedRoot != null) {
+        return _pathKey(uri, tocParts.take(namedRoot));
+      }
+      if (tocParts.length >= 2) {
+        final last = tocParts.last.toLowerCase().replaceFirst(
+            RegExp(r'\.html?$'), '');
+        if (_contentsRoutes.contains(last) &&
+            _specificSeriesSegment(tocParts[tocParts.length - 2])) {
+          if (!uri.hasQuery) return _pathKey(uri, tocParts.take(tocParts.length - 1));
+          return _tocKey(uri);
+        }
+        final route = tocParts[tocParts.length - 2].toLowerCase();
+        if (_contentsRoutes.contains(route) && _specificSeriesSegment(last)) {
+          return _tocKey(uri);
+        }
+      }
+    }
+    return 'chapter:${chapter.removeFragment()}';
+  }
+
+  static List<String> _segments(Uri uri) =>
+      uri.pathSegments.where((part) => part.isNotEmpty).toList();
+
+  static bool _specificSeriesSegment(String segment) {
+    final lower = segment.toLowerCase();
+    return !_genericSeriesSegments.contains(lower) &&
+        !RegExp(r'^(?:\d+|[a-z]{2}-[a-z]{2})$').hasMatch(lower);
+  }
+
+  static int? _namedSeriesRoot(List<String> parts) {
+    // A named route must carry a distinct work ID before any chapter slug.
+    for (var i = 0; i < parts.length - 1 && i < 2; i++) {
+      if (!_seriesRoutes.contains(parts[i].toLowerCase())) continue;
+      final candidate = parts[i + 1];
+      if (_specificSeriesSegment(candidate) || RegExp(r'^\d+$').hasMatch(candidate)) {
+        return i + 2;
+      }
+    }
+    return null;
+  }
+
+  static String _pathKey(Uri uri, Iterable<String> parts) => 'path:${uri.removeFragment().replace(pathSegments: parts)}';
+
+  static String _tocKey(Uri uri) => 'toc:${uri.replace(path: _withoutTrailingSlash(uri.path))}';
+
+  /// Identity used by releases before scoped descriptive chapter paths.
+  String get previousSeriesKey => _previousSeriesKeyFor(url, tocUrl: tocUrl);
+
+  static String _previousSeriesKeyFor(String chapterUrl, {String? tocUrl}) {
     final chapter = webDocument(chapterUrl);
     if (chapter == null) return chapterUrl;
     final toc = webLink(chapterUrl, tocUrl);
