@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 
 import '../models/chapter.dart';
-import '../models/glossary_entry.dart';
 import '../services/background_processing.dart';
 import '../services/interface_labels.dart';
 import '../services/narration_controller.dart';
@@ -12,11 +11,13 @@ enum GlossaryRepair { existing, rebuild, ignore }
 
 /// Fresh translations are staged in memory. The saved chapter is replaced
 /// only after the whole new translation succeeds; cancel/failure keep it.
-Future<Chapter?> showRetranslateDialog(BuildContext context, Chapter chapter) async {
+Future<Chapter?> showRetranslateDialog(
+    BuildContext context, Chapter chapter) async {
   final mode = await StorageService.instance.getTranslationMode();
   if (!context.mounted) return null;
   return showDialog<Chapter>(
-    context: context, barrierDismissible: false,
+    context: context,
+    barrierDismissible: false,
     builder: (_) => _RetranslateDialog(chapter, mode),
   );
 }
@@ -53,6 +54,7 @@ class _RetranslateDialogState extends State<_RetranslateDialog> {
     });
     final background = BackgroundProcessing.instance;
     final lease = Object();
+    ChapterWrite? write;
     final interruption = background.interruptions.listen((_) {
       if (!_saving) {
         _cancelled = true;
@@ -66,50 +68,83 @@ class _RetranslateDialogState extends State<_RetranslateDialog> {
       final key = await _storage.getApiKeyFor(provider);
       if (key == null || key.isEmpty) throw MissingApiKeyException();
       if (_cancelled || !mounted) throw TranslationCancelledException();
-      final translator = TranslationService(apiKey: key, mode: _mode, provider: provider);
+      final translator =
+          TranslationService(apiKey: key, mode: _mode, provider: provider);
       _translator = translator;
       final chapter = widget.chapter;
+      final currentWrite =
+          _storage.beginTranslation(chapter.id, chapter.seriesKey);
+      write = currentWrite;
+      bool cancelled() =>
+          _cancelled ||
+          !mounted ||
+          !_storage.translationIsCurrent(currentWrite);
       final old = _storage.glossaryFor(chapter.seriesKey);
-      // Interface exclusions are not translation mappings and still apply in ignore mode.
+      // Website interface exclusions still apply when ignoring story terms.
       var glossary = _repair == GlossaryRepair.ignore
-          ? old.where(InterfaceLabels.isInterfaceLabel).toList() : old;
-      var fresh = <GlossaryEntry>[];
+          ? old.where(InterfaceLabels.isInterfaceLabel).toList()
+          : old;
+      GlossaryRebuild? rebuild;
       if (_repair == GlossaryRepair.rebuild) {
         setState(() => _status = 'Rebuilding glossary…');
         final locked = old.where((e) => e.locked).toList();
-        fresh = await translator.extractGlossary(rawText: chapter.rawText, known: locked,
-          shouldCancel: () => _cancelled || !mounted);
-        if (fresh.isEmpty && old.any((e) => !e.locked && chapter.rawText.contains(e.source))) {
+        final fresh = await translator.extractGlossary(
+            rawText: chapter.rawText, known: locked, shouldCancel: cancelled);
+        if (fresh.isEmpty &&
+            old.any((e) => !e.locked &&
+                !InterfaceLabels.isInterfaceLabel(e) &&
+                chapter.rawText.contains(e.source))) {
           throw StateError('No replacement glossary terms returned');
         }
-        final sources = locked.map((e) => e.source).toSet();
-        // Keep the same one-binding-per-style invariant as stored glossaries.
-        final seen = <String>{};
-        fresh = fresh.where((e) => !sources.contains(e.source) &&
-            seen.add('${e.source}|${e.style.name}')).toList();
-        glossary = [...locked, ...fresh, ...old.where(InterfaceLabels.isInterfaceLabel)];
+        rebuild = _storage.prepareRebuild(currentWrite, chapter.rawText, fresh);
+        glossary = rebuild.entries;
       }
-      if (_cancelled || !mounted) throw TranslationCancelledException();
-      final result = await translator.translateChapter(rawText: chapter.rawText,
-        glossary: () => glossary, shouldCancel: () => _cancelled || !mounted,
-        onProgress: (current, total, _) {
-          if (mounted) setState(() { _total = total; _status = 'Translating $current/$total…'; });
-        },
-        onChunkComplete: (completed, total, _) {
-          if (mounted) setState(() { _completed = completed; _total = total; });
-        });
-      if (_cancelled || !mounted) throw TranslationCancelledException();
+      if (cancelled()) throw TranslationCancelledException();
+      final result = await translator.translateChapter(
+          rawText: chapter.rawText,
+          glossary: () => glossary,
+          shouldCancel: cancelled,
+          onProgress: (current, total, _) {
+            if (mounted) {
+              setState(() {
+                _total = total;
+                _status = 'Translating $current/$total…';
+              });
+            }
+          },
+          onChunkComplete: (completed, total, _) {
+            if (mounted) {
+              setState(() {
+                _completed = completed;
+                _total = total;
+              });
+            }
+          });
+      if (cancelled()) throw TranslationCancelledException();
       if (result.trim().isEmpty) throw StateError('Empty translation');
-      if (!_storage.isInitialized) throw StateError('Library storage unavailable');
-      setState(() { _saving = true; _status = 'Saving…'; });
-      final replacement = chapter.copyWith(translatedText: result, completedSourceChunks: 0,
-        translationMode: _mode.name, checkpointVersion: Chapter.currentCheckpointVersion,
-        lastReadAt: DateTime.now(), scrollPosition: 0);
-      if (_repair == GlossaryRepair.rebuild) {
-        await _storage.rebuildChapterGlossary(chapter.seriesKey, chapter.rawText, fresh);
+      if (!_storage.isInitialized) {
+        throw StateError('Library storage unavailable');
       }
-      await _storage.saveChapter(replacement);
-      if (mounted) Navigator.pop(context, replacement);
+      setState(() {
+        _saving = true;
+        _status = 'Saving…';
+      });
+      final replacement = chapter.copyWith(
+          translatedText: result,
+          completedSourceChunks: 0,
+          translationMode: _mode.name,
+          checkpointVersion: Chapter.currentCheckpointVersion,
+          lastReadAt: DateTime.now(),
+          scrollPosition: 0);
+      final published = await _storage.publishTranslation(
+        currentWrite,
+        replacement,
+        cancelled: cancelled,
+        rebuild: rebuild,
+        preserveProgress: false,
+      );
+      if (published == null) throw StateError('Library storage unavailable');
+      if (mounted) Navigator.pop(context, published);
     } on TranslationCancelledException {
       if (mounted) Navigator.pop(context);
     } catch (_) {
@@ -121,6 +156,7 @@ class _RetranslateDialogState extends State<_RetranslateDialog> {
         });
       }
     } finally {
+      if (write != null) _storage.endTranslation(write);
       _translator?.dispose();
       _translator = null;
       await interruption.cancel();

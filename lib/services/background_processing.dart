@@ -1,19 +1,25 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
-/// Reference-counted native foreground protection shared by translation,
-/// prefetch and synthesis. The service runs only while actual work is leased.
+/// Owns the native processing session while one or more jobs hold a lease.
 class BackgroundProcessing {
   BackgroundProcessing._(this._channel, this._supportsForegroundService) {
     _channel.setMethodCallHandler((call) async {
-      if (call.method == 'interrupted') {
+      final session = call.arguments;
+      if (call.method != 'interrupted' || session is! int || session != _session) return;
+      _interruptedSession = _session;
+      // Return immediately so a native start acknowledgement can still arrive.
+      unawaited(_serialize(() async {
+        if (_session != session) return;
+        _session = null;
         _protected = false;
         _leases.clear();
         _interruptions.add(null);
-      }
+      }));
     });
   }
 
@@ -32,8 +38,11 @@ class BackgroundProcessing {
   final _interruptions = StreamController<void>.broadcast();
   Future<void> _operations = Future.value();
   bool _protected = false;
+  int _lastId = DateTime.now().microsecondsSinceEpoch;
+  int? _session;
+  int? _interruptedSession;
 
-  bool get isProtected => _protected;
+  bool get isProtected => _protected && _interruptedSession != _session;
   Stream<void> get interruptions => _interruptions.stream;
 
   Future<void> _serialize(Future<void> Function() action) {
@@ -45,29 +54,64 @@ class BackgroundProcessing {
   Future<void> acquire(Object lease) {
     if (!_supportsForegroundService()) return Future.value();
     return _serialize(() async {
-        _leases.add(lease);
-        if (_protected) return;
-        try {
-          _protected = await _channel.invokeMethod<bool>('start')
-              .timeout(const Duration(seconds: 8)) == true;
-        } catch (_) {
-          _protected = false;
-          try { await _channel.invokeMethod<void>('stop'); } catch (_) {}
-        }
-      });
+      _leases.add(lease);
+      if (isProtected) return;
+      final session = ++_lastId;
+      _session = session;
+      _protected = false;
+      try {
+        final started = await _channel.invokeMethod<bool>('start', session)
+            .timeout(const Duration(seconds: 8));
+        _protected = started == true && _interruptedSession != session;
+        if (started != true && _interruptedSession != session) _session = null;
+      } catch (_) {
+        await _stop(session);
+        if (_interruptedSession != session) _session = null;
+      }
+    });
+  }
+
+  Future<void> _stop(int session) async {
+    try {
+      await _channel.invokeMethod<void>('stop', session)
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {
+      // A bounded platform acknowledgement must not block later Dart leases.
+    }
   }
 
   Future<void> release(Object lease) {
     if (!_supportsForegroundService()) return Future.value();
     return _serialize(() async {
-        _leases.remove(lease);
-        if (_leases.isNotEmpty || !_protected) return;
-        _protected = false;
-        try {
-          await _channel.invokeMethod<void>('stop');
-        } catch (_) {
-          // Android will release the service when the process exits.
-        }
-      });
+      _leases.remove(lease);
+      final session = _session;
+      if (_leases.isNotEmpty || session == null ||
+          session == _interruptedSession) {
+        return;
+      }
+      _session = null;
+      _protected = false;
+      await _stop(session);
+    });
+  }
+
+  Future<void> openNotificationSettings() async {
+    if (!_supportsForegroundService()) return;
+    await _channel.invokeMethod<void>('notificationSettings')
+        .timeout(const Duration(seconds: 3));
+  }
+
+  Future<void> requestNotificationPermission() async {
+    if (!_supportsForegroundService()) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      const key = 'preparation_notifications_requested';
+      if (prefs.getBool(key) == true) return;
+      await prefs.setBool(key, true);
+      await _channel.invokeMethod<void>('requestNotifications')
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {
+      // Preparation can run with notifications denied.
+    }
   }
 }

@@ -24,6 +24,7 @@ class _VoicePickerState extends State<_VoicePicker> {
   String? _selected;
   String? _error;
   String? _previewing;
+  final _speechOwner = Object();
   bool _loading = true;
   bool _saving = false;
 
@@ -39,7 +40,7 @@ class _VoicePickerState extends State<_VoicePicker> {
       _error = null;
     });
     try {
-      final list = await OfflineSpeech.voices();
+      final list = await OfflineSpeech.voices(owner: _speechOwner);
       final selected = await OfflineSpeech.selectedKey();
       if (!mounted) return;
       setState(() {
@@ -78,9 +79,9 @@ class _VoicePickerState extends State<_VoicePicker> {
       _error = null;
     });
     try {
-      await OfflineSpeech.preview(voice);
+      await OfflineSpeech.preview(voice, owner: _speechOwner);
     } catch (_) {
-      await OfflineSpeech.cancel();
+      await OfflineSpeech.cancel(_speechOwner);
       if (mounted) setState(() => _error = 'Preview failed. Verify that the voice is downloaded.');
     } finally {
       if (mounted) setState(() => _previewing = null);
@@ -97,7 +98,7 @@ class _VoicePickerState extends State<_VoicePicker> {
 
   @override
   void dispose() {
-    if (_previewing != null) unawaited(OfflineSpeech.cancel());
+    unawaited(OfflineSpeech.cancel(_speechOwner));
     super.dispose();
   }
 

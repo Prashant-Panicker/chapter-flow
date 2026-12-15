@@ -1,5 +1,7 @@
 import 'package:hive_ce/hive.dart';
 
+import '../services/web_navigation.dart';
+
 /// A single saved chapter: raw source text + English translation,
 /// plus enough link/context info to resume reading and keep navigating.
 class Chapter {
@@ -47,6 +49,7 @@ class Chapter {
   /// Older saved translations have unknown mode; unversioned checkpoints restart.
   final String translationMode;
   final int checkpointVersion;
+  final int glossaryRevision;
   static const int currentCheckpointVersion = 1;
 
   Chapter({
@@ -70,11 +73,14 @@ class Chapter {
     this.checkpointParts,
     this.translationMode = 'full',
     this.checkpointVersion = 0,
+    this.glossaryRevision = 0,
   });
 
   /// True when [translatedText] is a finished translation, not a checkpoint.
   bool get isFullyTranslated =>
       translatedText.isNotEmpty && completedSourceChunks == 0;
+
+  bool get hasBeenRead => lastReadAt.millisecondsSinceEpoch != 0;
 
   bool canReuseTranslation(String source, String mode) =>
       rawText == source &&
@@ -85,23 +91,204 @@ class Chapter {
               completedSourceChunks > 0 &&
               checkpointParts?.length == completedSourceChunks));
 
-  /// A novel is identified by its source-language title plus the site it is
-  /// hosted on, so the same novel on two sites stays two library entries.
-  static String seriesKeyFor(
-    String sourceDomain,
-    String bookTitle, {
-    String? fallbackUrl,
+  static const _seriesRoutes = {
+    'book', 'books', 'novel', 'novels', 'series', 'story', 'stories', 'fiction',
+  };
+  static const _chapterRoutes = {
+    'chapter', 'chapters', 'read', 'reader', 'episode', 'episodes',
+    'chapter-list', 'chapterlist', 'ch',
+  };
+  static const _contentsRoutes = {
+    'toc', 'contents', 'catalog', 'index', 'table-of-contents',
+  };
+  static final _genericSeriesSegments = {
+    ..._seriesRoutes, ..._chapterRoutes, ..._contentsRoutes,
+    'en', 'cn', 'zh', 'ja', 'ko', 'eng', 'm', 'mobile', 'web',
+    'app', 'home', 'api', 'content', 'library', 'latest', 'search', 'list',
+  };
+
+  static String seriesKeyFor(String chapterUrl, {String? tocUrl}) =>
+      _seriesKeyFor(chapterUrl, tocUrl, reconcileContents: true);
+
+  /// The path-first identity used before alternate routes shared Contents.
+  String get seriesKeyV3 =>
+      _seriesKeyFor(url, tocUrl, reconcileContents: false);
+
+  static String _seriesKeyFor(
+    String chapterUrl,
+    String? tocUrl, {
+    required bool reconcileContents,
   }) {
-    final host = sourceDomain.trim().toLowerCase();
-    final title = bookTitle.trim().toLowerCase();
-    if ((title.isEmpty || title == host) && fallbackUrl != null) {
-      return '$host::unknown::$fallbackUrl';
+    final chapter = webDocument(chapterUrl);
+    if (chapter == null) return 'chapter:$chapterUrl';
+    final path = _chapterPathKey(chapter);
+    final toc = webLink(chapterUrl, tocUrl);
+    final contents = _contentsKey(chapterUrl, toc);
+    if (reconcileContents && path != null && contents != null &&
+        _compatibleWorkPaths(path, contents, toc!)) {
+      return contents;
     }
-    return '$host::$title';
+    return path ?? contents ?? 'chapter:${chapter.removeFragment()}';
   }
 
-  String get seriesKey =>
-      seriesKeyFor(sourceDomain, bookTitle, fallbackUrl: tocUrl ?? url);
+  static String? _chapterPathKey(Uri chapter) {
+    final parts = _segments(chapter);
+    if (!chapter.hasQuery) {
+      final namedRoot = _namedSeriesRoot(parts);
+      if (namedRoot != null && namedRoot < parts.length) {
+        return _pathKey(chapter, parts.take(namedRoot));
+      }
+      if (parts.length > 1) {
+        final parent = parts[parts.length - 2].toLowerCase();
+        final explicitChapterDirectory = _chapterRoutes.contains(parent);
+        final leaf = parts.last;
+        final numbered = RegExp(
+          r'^\d+(?:\.\d+)?(?:\.(?:html?|aspx?))?$',
+          caseSensitive: false,
+        ).hasMatch(leaf);
+        final chapterSlug = RegExp(
+          r'^(?:chapter|ch|episode)(?:[-_][\w-]+|\d+(?:[._-][\w-]+)*)(?:\.html?)?$',
+          caseSensitive: false,
+        ).hasMatch(leaf);
+        final path = parts.take(parts.length - (explicitChapterDirectory ? 2 : 1));
+        if ((explicitChapterDirectory || numbered || chapterSlug) &&
+            path.isNotEmpty && _specificSeriesSegment(path.last)) {
+          return _pathKey(chapter, path);
+        }
+      }
+    }
+    return null;
+  }
+
+  static String? _contentsKey(String chapterUrl, String? toc) {
+    if (toc != null && !isRequestedDocument(chapterUrl, toc)) {
+      final uri = Uri.parse(toc);
+      final tocParts = _segments(uri);
+      final namedRoot = _namedSeriesRoot(tocParts);
+      if (!uri.hasQuery && namedRoot != null) {
+        return _pathKey(uri, tocParts.take(namedRoot));
+      }
+      if (tocParts.length >= 2) {
+        final last = tocParts.last.toLowerCase().replaceFirst(
+            RegExp(r'\.html?$'), '');
+        if (_contentsRoutes.contains(last) &&
+            _specificSeriesSegment(tocParts[tocParts.length - 2])) {
+          if (!uri.hasQuery) return _pathKey(uri, tocParts.take(tocParts.length - 1));
+          return _tocKey(uri);
+        }
+        final route = tocParts[tocParts.length - 2].toLowerCase();
+        if (_contentsRoutes.contains(route) && _specificSeriesSegment(last)) {
+          return _tocKey(uri);
+        }
+      }
+    }
+    return null;
+  }
+
+  static bool _compatibleWorkPaths(
+    String chapterKey,
+    String contentsKey,
+    String tocUrl,
+  ) {
+    if (chapterKey == contentsKey) return true;
+    if (!contentsKey.startsWith('path:')) return false;
+    final chapter = _segments(Uri.parse(chapterKey.substring(5)));
+    final contents = _segments(Uri.parse(contentsKey.substring(5)));
+    if (chapter.last != contents.last) return false;
+    final toc = _segments(Uri.parse(tocUrl));
+    if (toc.length != contents.length) {
+      final leaf = toc.last.toLowerCase().replaceFirst(RegExp(r'\.html?$'), '');
+      if (toc.length != contents.length + 1 || !_contentsRoutes.contains(leaf)) {
+        return false;
+      }
+    }
+    // Match an explicit work ID across recognized routes. Locale prefixes
+    // must agree when present, and generic routes supply no work ID.
+    List<String>? scope(List<String> parts) {
+      if (parts.length == 1) return const [];
+      final route = parts[parts.length - 2].toLowerCase();
+      if (!_seriesRoutes.contains(route) && !_chapterRoutes.contains(route)) {
+        return null;
+      }
+      return parts.sublist(0, parts.length - 2);
+    }
+    final chapterScope = scope(chapter);
+    final contentsScope = scope(contents);
+    return chapterScope != null && contentsScope != null &&
+        chapterScope.length == contentsScope.length &&
+        chapterScope.indexed.every((part) => contentsScope[part.$1] == part.$2);
+  }
+
+  static List<String> _segments(Uri uri) =>
+      uri.pathSegments.where((part) => part.isNotEmpty).toList();
+
+  static bool _specificSeriesSegment(String segment) {
+    final lower = segment.toLowerCase();
+    return !_genericSeriesSegments.contains(lower) &&
+        !RegExp(r'^(?:\d+|[a-z]{2}-[a-z]{2})$').hasMatch(lower);
+  }
+
+  static int? _namedSeriesRoot(List<String> parts) {
+    // A named route must carry a distinct work ID before any chapter slug.
+    for (var i = 0; i < parts.length - 1 && i < 2; i++) {
+      if (!_seriesRoutes.contains(parts[i].toLowerCase())) continue;
+      final candidate = parts[i + 1];
+      if (_specificSeriesSegment(candidate) || RegExp(r'^\d+$').hasMatch(candidate)) {
+        return i + 2;
+      }
+    }
+    return null;
+  }
+
+  static String _pathKey(Uri uri, Iterable<String> parts) => 'path:${uri.removeFragment().replace(pathSegments: parts)}';
+
+  static String _tocKey(Uri uri) => 'toc:${uri.replace(path: _withoutTrailingSlash(uri.path))}';
+
+  /// Identity used by releases before scoped descriptive chapter paths.
+  String get previousSeriesKey => _previousSeriesKeyFor(url, tocUrl: tocUrl);
+
+  static String _previousSeriesKeyFor(String chapterUrl, {String? tocUrl}) {
+    final chapter = webDocument(chapterUrl);
+    if (chapter == null) return chapterUrl;
+    final toc = webLink(chapterUrl, tocUrl);
+    if (toc != null && !isRequestedDocument(chapterUrl, toc)) {
+      final uri = Uri.parse(toc);
+      return 'toc:${uri.replace(path: _withoutTrailingSlash(uri.path))}';
+    }
+
+    // Use recognizable chapter suffixes only. Ambiguous URLs are kept apart.
+    final parts = chapter.pathSegments.where((part) => part.isNotEmpty).toList();
+    final numericChapter = RegExp(r'^\d+(?:\.\d+)?(?:\.(?:html?|aspx?))?$', caseSensitive: false);
+    final labelledChapter = RegExp(r'^(?:chapter|ch|episode)[-_]?\d+(?:\.\d+)?(?:\.(?:html?|aspx?))?$', caseSensitive: false);
+    if (!chapter.hasQuery && parts.length >= 2) {
+      final name = parts.last;
+      if (labelledChapter.hasMatch(name) || numericChapter.hasMatch(name)) {
+        parts.removeLast();
+        if (parts.isNotEmpty && const {'chapter', 'chapters', 'read', 'episode'}
+            .contains(parts.last.toLowerCase())) {
+          parts.removeLast();
+        }
+        if (parts.isNotEmpty) {
+          return 'path:${chapter.removeFragment().replace(pathSegments: parts)}';
+        }
+      }
+    }
+    return 'chapter:${chapter.removeFragment()}';
+  }
+
+  static String _withoutTrailingSlash(String path) =>
+      path.endsWith('/') ? path.substring(0, path.length - 1) : path;
+
+  String get seriesKey => seriesKeyFor(url, tocUrl: tocUrl);
+
+  /// The old title-based identity is retained solely to migrate saved terms.
+  String get legacySeriesKey {
+    final host = sourceDomain.trim().toLowerCase();
+    final title = bookTitle.trim().toLowerCase();
+    return title.isEmpty || title == host
+        ? '$host::unknown::${tocUrl ?? url}'
+        : '$host::$title';
+  }
 
   /// Best available English-ish name for the novel.
   String get displayBookTitle {
@@ -138,6 +325,7 @@ class Chapter {
     List<String>? checkpointParts,
     String? translationMode,
     int? checkpointVersion,
+    int? glossaryRevision,
   }) {
     final chunks = completedSourceChunks ?? this.completedSourceChunks;
     return Chapter(
@@ -163,6 +351,7 @@ class Chapter {
           chunks > 0 ? (checkpointParts ?? this.checkpointParts) : null,
       translationMode: translationMode ?? this.translationMode,
       checkpointVersion: checkpointVersion ?? this.checkpointVersion,
+      glossaryRevision: glossaryRevision ?? this.glossaryRevision,
     );
   }
 }
@@ -201,13 +390,14 @@ class ChapterAdapter extends TypeAdapter<Chapter> {
       checkpointParts: (fields[17] as List?)?.cast<String>(),
       translationMode: fields[18] as String? ?? 'legacy',
       checkpointVersion: fields[19] as int? ?? 0,
+      glossaryRevision: fields[20] as int? ?? 0,
     );
   }
 
   @override
   void write(BinaryWriter writer, Chapter obj) {
     writer
-      ..writeByte(20)
+      ..writeByte(21)
       ..writeByte(0)
       ..write(obj.id)
       ..writeByte(1)
@@ -247,6 +437,8 @@ class ChapterAdapter extends TypeAdapter<Chapter> {
       ..writeByte(18)
       ..write(obj.translationMode)
       ..writeByte(19)
-      ..write(obj.checkpointVersion);
+      ..write(obj.checkpointVersion)
+      ..writeByte(20)
+      ..write(obj.glossaryRevision);
   }
 }

@@ -5,6 +5,7 @@ import 'package:chapterflow/models/chapter.dart';
 import 'package:chapterflow/models/glossary_entry.dart';
 import 'package:chapterflow/screens/offline_reader_screen.dart';
 import 'package:chapterflow/screens/reader_screen.dart';
+import 'package:chapterflow/services/extraction_js.dart';
 import 'package:chapterflow/services/translation_service.dart';
 import 'package:chapterflow/services/background_processing.dart';
 import 'package:chapterflow/services/next_chapter_prefetch.dart';
@@ -70,6 +71,43 @@ void main() {
     messenger.setMockMethodCallHandler(channel, null);
   });
 
+  testWidgets('a stale native service callback cannot revoke newer leases',
+      (tester) async {
+    const channel = MethodChannel('chapterflow/test/session-lease');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final starts = <int>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'start') {
+        starts.add(call.arguments as int);
+        return true;
+      }
+      return null;
+    });
+    final processing = BackgroundProcessing.forTest(channel);
+    final first = Object();
+    final next = Object();
+    await processing.acquire(first);
+    await processing.release(first);
+    await processing.acquire(next);
+    expect(starts, hasLength(2));
+
+    Future<void> interrupt(int id) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall('interrupted', id)),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    await interrupt(starts.first);
+    expect(processing.isProtected, isTrue);
+    await interrupt(starts.last);
+    expect(processing.isProtected, isFalse);
+    await processing.release(next);
+    messenger.setMockMethodCallHandler(channel, null);
+  });
+
   testWidgets('protected translation and next prefetch continue with no visible reader frames',
       (tester) async {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -104,6 +142,8 @@ void main() {
         prefetchPageLoader: (_) async {
           fetched++;
           return const PrefetchPage(next, {
+            'url': next,
+            'chapterEvidence': true,
             'bookTitle': 'Book',
             'chapterTitle': 'Chapter 2',
             'bodyText': 'A different chapter with enough source text to be extracted.',
@@ -210,6 +250,8 @@ void main() {
           fetched++;
           expect(url, nextUrl);
           return const PrefetchPage(nextUrl, {
+            'url': nextUrl,
+            'chapterEvidence': true,
             'bookTitle': 'Book',
             'chapterTitle': 'Chapter 2',
             'chapterNumber': '2',
@@ -241,6 +283,90 @@ void main() {
     expect(find.text('Prepared next translation'), findsOneWidget);
     expect(translations, 2);
     expect(fetched, 1);
+  });
+
+  testWidgets('slow translation after Next does not time out navigation',
+      (tester) async {
+    final translation = Completer<String>();
+    var translations = 0;
+    final webView = _NavigatingWebView(
+      finalUrl: 'https://test.invalid/chapter/2',
+    );
+    await tester.pumpWidget(_foregroundNavigationReader(
+      webView,
+      () async => _Translator(translate: (_, __, ___) {
+        translations++;
+        return translations == 1
+            ? Future.value('First translation')
+            : translation.future;
+      }),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Next'));
+    await _settleChapterDocument(tester);
+    expect(webView.chapterReads, 2);
+    expect(translations, 2);
+    await tester.pump(const Duration(seconds: 36));
+    expect(find.text('Navigation failed.'), findsNothing);
+    expect(find.text('Chapter not found.'), findsNothing);
+    translation.complete('Finished after the navigation deadline');
+    await tester.pumpAndSettle();
+    expect(find.text('Finished after the navigation deadline'), findsOneWidget);
+  });
+
+  for (final scenario in [
+    (name: 'same-origin account redirect', url: 'https://test.invalid/account', status: 200, navigatesDuringJs: false),
+    (name: 'unexpected origin', url: 'https://other.invalid/chapter/2.html', status: 200, navigatesDuringJs: false),
+    (name: '404 chapter template', url: _nextNavigationUrl, status: 404, navigatesDuringJs: false),
+    (name: 'document changes during extraction', url: _nextNavigationUrl, status: 200, navigatesDuringJs: true),
+  ]) {
+    testWidgets('Next rejects ${scenario.name} without translating', (tester) async {
+      var requests = 0;
+      final webView = _NavigatingWebView(
+        finalUrl: scenario.url,
+        status: scenario.status,
+        navigatesDuringJs: scenario.navigatesDuringJs,
+      );
+      await tester.pumpWidget(_foregroundNavigationReader(
+        webView,
+        () async => _Translator(translate: (_, __, ___) async {
+          requests++;
+          return 'First translation';
+        }),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Next'));
+      await _settleChapterDocument(tester);
+      await tester.pumpAndSettle();
+      expect(webView.loads, 1);
+      expect(webView.chapterReads, scenario.navigatesDuringJs ? 1 : 0);
+      expect(requests, 1);
+      expect(find.text('First translation'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+    });
+  }
+
+  test('prefetch validates injected page evidence before building AI client',
+      () async {
+    for (final data in [
+      {'url': 'https://test.invalid/account', 'chapterEvidence': true},
+      {'url': _nextNavigationUrl, 'chapterEvidence': true, 'responseStatus': 404},
+      {'url': _nextNavigationUrl, 'chapterEvidence': false},
+    ]) {
+      final job = NextChapterPrefetch(
+        targetUrl: _nextNavigationUrl,
+        sourceUrl: _previousNavigationUrl,
+        sourceText: 'Current passage',
+        translationMode: 'full',
+        buildTranslator: () async => fail('Unexpected AI request'),
+        onStatus: (_) {},
+        pageLoader: (_) async => PrefetchPage(_nextNavigationUrl, {
+          ...data,
+          'bodyText': 'This long template should not be billed as a novel chapter.',
+        }),
+      );
+      expect(await job.run(), isNull);
+    }
   });
 
   testWidgets('switching Auto off cancels the next chapter fetch',
@@ -277,6 +403,8 @@ void main() {
     await tester.tap(find.byTooltip('Turn auto-translate off'));
     await tester.pumpAndSettle();
     pending.complete(const PrefetchPage(nextUrl, {
+      'url': nextUrl,
+      'chapterEvidence': true,
       'bookTitle': 'Book',
       'chapterTitle': 'Chapter 2',
       'bodyText': 'A different chapter with enough source text to be extracted.',
@@ -287,7 +415,7 @@ void main() {
     expect(find.text('Next chapter ready'), findsNothing);
   });
 
-  test('prefetch restricts navigation to distinct HTTP(S) same-origin pages', () {
+  test('prefetch restricts navigation to distinct HTTPS same-origin pages', () {
     const source = 'https://test.invalid/chapter/1';
     expect(NextChapterPrefetch.canPrefetch(
       source, 'https://test.invalid/chapter/2'), isTrue);
@@ -342,6 +470,80 @@ Widget _reader(Future<TranslationService?> Function() build) => MaterialApp(
       ),
     );
 
+const _previousNavigationUrl = 'https://test.invalid/chapter/1';
+const _nextNavigationUrl = 'https://test.invalid/chapter/2.html';
+
+Widget _foregroundNavigationReader(
+  _NavigatingWebView webView,
+  Future<TranslationService?> Function() build,
+) => MaterialApp(
+      home: ReaderScreen(
+        url: _previousNavigationUrl,
+        pageTitle: 'Chapter 1',
+        bodyText: 'Current passage',
+        bookTitle: 'Book',
+        nextUrl: _nextNavigationUrl,
+        webViewController: webView,
+        translatorBuilder: build,
+        prefetchPageLoader: (_) async => throw StateError(
+          'Fixture routes Next through the visible WebView',
+        ),
+      ),
+    );
+
+Future<void> _settleChapterDocument(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 400));
+  await tester.pump(const Duration(milliseconds: 400));
+  await tester.pump();
+}
+
+class _NavigatingWebView implements InAppWebViewController {
+  _NavigatingWebView({
+    required this.finalUrl,
+    this.status = 200,
+    this.navigatesDuringJs = false,
+  });
+  final String finalUrl;
+  final int status;
+  final bool navigatesDuringJs;
+  String _url = _previousNavigationUrl;
+  int loads = 0;
+  int chapterReads = 0;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    switch (invocation.memberName) {
+      case #getUrl:
+        return Future<WebUri?>.value(WebUri(_url));
+      case #loadUrl:
+        loads++;
+        _url = finalUrl;
+        return Future<void>.value();
+      case #getProgress:
+        return Future<int?>.value(100);
+      case #evaluateJavascript:
+        if (invocation.namedArguments[#source] == kPageStateJs) {
+          return Future<dynamic>.value({'url': _url, 'responseStatus': status});
+        }
+        expect(invocation.namedArguments[#source], kExtractChapterJs);
+        final extractedUrl = _url;
+        chapterReads++;
+        if (navigatesDuringJs) _url = 'https://test.invalid/account';
+        return Future<dynamic>.value({
+          'url': extractedUrl,
+          'responseStatus': status,
+          'chapterEvidence': true,
+          'pageTitle': 'Chapter 2',
+          'bookTitle': 'Book',
+          'bodyText': 'This is a stable and distinct chapter body for the fixture.',
+        });
+      default:
+        return super.noSuchMethod(invocation);
+    }
+  }
+}
+
 class _Controller implements InAppWebViewController {
   @override
   dynamic noSuchMethod(Invocation invocation) {
@@ -360,7 +562,7 @@ class _Translator extends TranslationService {
   ) translate;
 
   @override
-  Future<String> translateTitle(String title) async => title;
+  Future<String> translateTitle(String title, {String? scope}) async => title;
 
   @override
   Future<List<GlossaryEntry>> extractGlossary({

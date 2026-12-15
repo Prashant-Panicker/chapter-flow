@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 import '../services/ai_provider.dart';
+import '../services/background_processing.dart';
 import '../services/storage_service.dart';
 import '../services/translation_service.dart';
 import '../theme/app_theme.dart';
@@ -19,6 +20,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _obscure = true;
   bool _hasKey = false;
   bool _saving = false;
+  bool _loadingProvider = true;
+  int _providerRevision = 0;
   String _savedKey = '';
   TranslationMode _translationMode = TranslationMode.full;
   AiProvider _provider = AiProvider.kimi;
@@ -36,6 +39,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _loadAll() async {
+    final revision = _providerRevision;
     final provider = await StorageService.instance.getAiProvider();
     // The keystore can be unavailable (locked, corrupted, or unmocked in
     // tests); the rest of Settings still has to render.
@@ -46,8 +50,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       key = null;
     }
     final mode = await StorageService.instance.getTranslationMode();
-    if (!mounted) return;
+    if (!mounted || revision != _providerRevision) return;
     setState(() {
+      _loadingProvider = false;
       _provider = provider;
       _hasKey = key != null && key.isNotEmpty;
       _savedKey = key ?? '';
@@ -57,39 +62,59 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _switchProvider(AiProvider next) async {
-    if (next == _provider) return;
-    await StorageService.instance.setAiProvider(next);
-    final key = await StorageService.instance.getApiKeyFor(next);
-    if (!mounted) return;
+    if (next == _provider || _loadingProvider) return;
+    final revision = ++_providerRevision;
     setState(() {
       _provider = next;
-      _hasKey = key != null && key.isNotEmpty;
-      _savedKey = key ?? '';
-      _controller.text = key ?? '';
+      _loadingProvider = true;
+      _hasKey = false;
+      _savedKey = '';
+      _controller.clear();
     });
+    try {
+      await StorageService.instance.setAiProvider(next);
+      final key = await StorageService.instance.getApiKeyFor(next);
+      if (!mounted || revision != _providerRevision) return;
+      setState(() {
+        _hasKey = key != null && key.isNotEmpty;
+        _savedKey = key ?? '';
+        _controller.text = key ?? '';
+      });
+    } catch (_) {
+      if (mounted && revision == _providerRevision) {
+        _showSnack('Could not load the provider key.');
+      }
+    } finally {
+      if (mounted && revision == _providerRevision) {
+        setState(() => _loadingProvider = false);
+      }
+    }
   }
 
   Future<void> _saveKey() async {
+    if (_saving || _loadingProvider) return;
+    final provider = _provider;
+    final revision = _providerRevision;
     final value = _controller.text.trim();
     if (value.isEmpty) {
       _showSnack('Enter a key first.');
       return;
     }
     setState(() => _saving = true);
-    final translator = TranslationService(apiKey: value, provider: _provider);
+    final translator = TranslationService(apiKey: value, provider: provider);
     try {
       await translator.validateApiKey();
-      await StorageService.instance.setApiKeyFor(_provider, value);
-      if (!mounted) return;
+      await StorageService.instance.setApiKeyFor(provider, value);
+      if (!mounted || revision != _providerRevision) return;
       setState(() {
         _hasKey = true;
         _savedKey = value;
       });
       _showSnack('API key saved for ${_provider.displayName}.');
     } on ApiKeyValidationException catch (e) {
-      _showSnack(e.message);
+      if (revision == _providerRevision) _showSnack(e.message);
     } catch (_) {
-      _showSnack('Could not save key.');
+      if (revision == _providerRevision) _showSnack('Could not save key.');
     } finally {
       translator.dispose();
       if (mounted) setState(() => _saving = false);
@@ -97,9 +122,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _clearKey() async {
+    final provider = _provider;
+    final revision = _providerRevision;
     try {
-      await StorageService.instance.clearApiKeyFor(_provider);
-      if (!mounted) return;
+      await StorageService.instance.clearApiKeyFor(provider);
+      if (!mounted || revision != _providerRevision) return;
       setState(() {
         _hasKey = false;
         _savedKey = '';
@@ -244,7 +271,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ],
               selected: {_provider},
-              onSelectionChanged: (set) {
+              onSelectionChanged: _loadingProvider ? null : (set) {
                 if (set.isNotEmpty) _switchProvider(set.first);
               },
             ),
@@ -271,6 +298,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             TextField(
               controller: _controller,
               obscureText: _obscure,
+              enabled: !_loadingProvider,
+              autocorrect: false,
+              enableSuggestions: false,
               onChanged: (_) => setState(() {}),
               style: const TextStyle(color: AppTheme.textPrimary),
               decoration: InputDecoration(
@@ -293,7 +323,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 ElevatedButton(
-                  onPressed: _saving ? null : _saveKey,
+                  onPressed: _saving || _loadingProvider ? null : _saveKey,
                   child: _saving
                       ? const SizedBox(
                           width: 16,
@@ -307,7 +337,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 if (_hasKey)
                   OutlinedButton(
-                    onPressed: _saving ? null : _clearKey,
+                    onPressed: _saving || _loadingProvider ? null : _clearKey,
                     child: const Text('Clear'),
                   ),
                 if (showingSavedKey)
@@ -346,6 +376,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _sectionCard(
           title: 'Audiobook',
           children: [
+            if (Theme.of(context).platform == TargetPlatform.android)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.notifications_outlined),
+                title: const Text('Preparation notifications'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () async {
+                  try {
+                    await BackgroundProcessing.instance.openNotificationSettings();
+                  } catch (_) {
+                    _showSnack('Could not open notification settings.');
+                  }
+                },
+              ),
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.record_voice_over_outlined),

@@ -1,12 +1,14 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../main.dart' show browserNavigationUrl, rootTabIndex;
 import '../models/chapter.dart';
 import '../services/storage_service.dart';
 import '../services/interface_labels.dart';
+import '../services/background_processing.dart';
+import '../services/web_navigation.dart';
+import '../services/reader_display.dart';
 import '../services/narration_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader_nav_bar.dart';
@@ -31,12 +33,12 @@ class OfflineReaderScreen extends StatefulWidget {
 class _OfflineReaderScreenState extends State<OfflineReaderScreen>
     with WidgetsBindingObserver {
   final ScrollController _scrollController = ScrollController();
+  Timer? _progressTimer;
   bool _fullscreen = false;
 
   void _toggleFullscreen() {
     setState(() => _fullscreen = !_fullscreen);
-    unawaited(SystemChrome.setEnabledSystemUIMode(
-      _fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge));
+    unawaited(setReaderFullscreen(_fullscreen));
   }
   late Chapter _chapter;
   _OfflineViewMode _mode = _OfflineViewMode.english;
@@ -48,6 +50,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_queueProgress);
     _chapter = widget.chapter;
     WidgetsBinding.instance.addObserver(this);
     _loadPrefs();
@@ -55,7 +58,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
 
   @override
   void dispose() {
-    if (_fullscreen) unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    if (_fullscreen) unawaited(setReaderFullscreen(false));
     WidgetsBinding.instance.removeObserver(this);
     _persistProgress();
     _scrollController.dispose();
@@ -96,7 +99,15 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
     });
   }
 
+  void _queueProgress() {
+    if (_mode != _OfflineViewMode.english || _pendingScrollRestore != null) return;
+    _progressTimer?.cancel();
+    _progressTimer = Timer(const Duration(milliseconds: 500), _persistProgress);
+  }
+
   void _persistProgress() {
+    _progressTimer?.cancel();
+    if (_mode != _OfflineViewMode.english) return;
     if (_pendingScrollRestore != null || !_scrollController.hasClients) return;
     final max = _scrollController.position.maxScrollExtent;
     if (max <= 0) return;
@@ -104,7 +115,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
       StorageService.instance.saveReadingProgress(
         _chapter.url,
         (_scrollController.offset / max).clamp(0.0, 1.0),
-      ),
+      ).catchError((Object _) {}),
     );
   }
 
@@ -120,6 +131,9 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
 
   Future<void> _setContinuousEnabled(bool enabled) async {
     setState(() => _continuousEnabled = enabled);
+    if (enabled) {
+      unawaited(BackgroundProcessing.instance.requestNotificationPermission());
+    }
     await StorageService.instance.setContinuousEnabled(enabled);
   }
 
@@ -127,7 +141,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
   /// instantly and stays offline; anything else needs the live page, which
   /// only exists on the Browser tab.
   Future<void> _openToc() async {
-    final toc = _chapter.tocUrl;
+    final toc = webLink(_chapter.url, _chapter.tocUrl);
     if (toc == null) return;
     final selection = await showTranslatedToc(context,
       tocUrl: toc, currentUrl: _chapter.url, book: _chapter.displayBookTitle);
@@ -155,7 +169,9 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
   }
 
   Future<void> _follow(String? url, {required String label}) async {
-    if (url == null || url.isEmpty) return;
+    final target = webLink(_chapter.url, url);
+    if (target == null || isRequestedDocument(_chapter.url, target)) return;
+    url = target;
     _persistProgress();
     await NarrationController.instance.stopSession();
     if (!mounted) return;
@@ -176,8 +192,8 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
 
   Future<NarrationChapter?> _nextNarrationChapter(bool Function() isCurrent) async {
     final source = _chapter.url;
-    final target = _chapter.nextUrl;
-    if (!mounted || !isCurrent() || target == null || target == source) return null;
+    final target = webLink(source, _chapter.nextUrl);
+    if (!mounted || !isCurrent() || target == null || isRequestedDocument(source, target)) return null;
     final next = StorageService.instance.getChapter(target);
     if (next == null || !next.isFullyTranslated || next.checkpointVersion < 0 ||
         next.translationMode != _chapter.translationMode) {
@@ -190,7 +206,10 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
       book: next.displayBookTitle,
       text: _cleanEnglish(next),
       onSelected: () {
-        if (!mounted || _chapter.url != source) return;
+        if (!mounted || _chapter.url != source ||
+            !StorageService.instance.isCurrentChapter(next)) {
+          return false;
+        }
         _persistProgress();
         setState(() {
           _chapter = next;
@@ -198,6 +217,7 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
         });
         _restoreProgress();
         unawaited(StorageService.instance.touchLastRead(next.url));
+        return true;
       },
     );
   }
@@ -269,7 +289,15 @@ class _OfflineReaderScreenState extends State<OfflineReaderScreen>
           ),
           PopupMenuButton<_OfflineViewMode>(
             initialValue: _mode,
-            onSelected: (m) => setState(() => _mode = m),
+            onSelected: (mode) {
+              _persistProgress();
+              setState(() => _mode = mode);
+              if (mode == _OfflineViewMode.english) {
+                _restoredPosition = false;
+                _chapter = StorageService.instance.getChapter(_chapter.url) ?? _chapter;
+                _restoreProgress();
+              }
+            },
             itemBuilder: (_) => const [
               PopupMenuItem(
                 value: _OfflineViewMode.english,

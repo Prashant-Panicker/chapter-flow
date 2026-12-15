@@ -49,9 +49,14 @@ const String kExtractChapterJs = r"""
     '#content', 'article', '.content', '.txt', '.text', '.chapter', '#chapters'
   ];
   var bodyEl = null;
+  var chapterBody = false;
   for (var i = 0; i < bodySelectors.length; i++) {
     var el = document.querySelector(bodySelectors[i]);
-    if (el && textOf(el).length > 40) { bodyEl = el; break; }
+    if (el && textOf(el).length > 40) {
+      bodyEl = el;
+      chapterBody = i < bodySelectors.indexOf('#content');
+      break;
+    }
   }
   var bodyText = bodyEl ? textOf(bodyEl) : '';
 
@@ -240,6 +245,8 @@ const String kExtractChapterJs = r"""
     try {
       var parsed = new URL(u, document.location.href);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      if (parsed.origin !== document.location.origin || parsed.username || parsed.password) return null;
+      parsed.hash = '';
       return parsed.toString();
     } catch (e) {
       return null;
@@ -247,7 +254,12 @@ const String kExtractChapterJs = r"""
   }
 
   return JSON.stringify({
+    url: document.location.href,
     bodyText: bodyText,
+    accountPage: Boolean(document.querySelector('input[type="password"]')),
+    responseStatus: (performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0,
+    chapterEvidence: chapterBody || Boolean(findChapterNumber()) ||
+      Boolean(document.querySelector('#chapter-title, .chapter-title, .chapter_title')),
     pageTitle: document.title || '',
     bookTitle: findBookTitle(),
     chapterTitle: findChapterTitle(),
@@ -294,7 +306,10 @@ const String kPageStateJs = r"""
 
     var text = document.body ? (document.body.innerText || '').trim() : '';
     return JSON.stringify({
+      url: document.location.href,
       challenge: challenge,
+      accountPage: Boolean(document.querySelector('input[type="password"]')),
+      responseStatus: (performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0,
       textLength: text.length
     });
   } catch (e) {

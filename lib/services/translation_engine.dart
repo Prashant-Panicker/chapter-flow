@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HttpDate, IOException;
+import 'dart:math';
 
 import 'package:dio/dio.dart';
 
@@ -94,17 +96,21 @@ class TranslationEngine {
     List<GlossaryEntry> glossary,
   ) {
     if (glossary.isEmpty) return const [];
-    final storyTerms = glossary.where((e) => !InterfaceLabels.isInterfaceLabel(e)).toList();
+    final storyTerms = glossary.where((e) => !InterfaceLabels.isInterfaceLabel(e));
     final locked = storyTerms.where((e) => e.locked).map((e) => e.source).toSet();
-    final matches = storyTerms.where((e) => chunk.contains(e.source) &&
-        (e.locked || !locked.contains(e.source))).toList(growable: false);
+    final matches = storyTerms
+        .where((e) =>
+            chunk.contains(e.source) &&
+            (e.locked || !locked.contains(e.source)))
+        .toList(growable: false);
     if (matches.length <= maxInjectedTerms) return matches;
     final sorted = matches.toList()
       ..sort((a, b) {
         if (a.locked != b.locked) return a.locked ? -1 : 1;
         return b.source.length.compareTo(a.source.length);
       });
-    return sorted.take(maxInjectedTerms).toList(growable: false);
+    final lockedCount = sorted.where((entry) => entry.locked).length;
+    return sorted.take(max(maxInjectedTerms, lockedCount)).toList(growable: false);
   }
 
   String _glossaryBlock(List<GlossaryEntry> terms) {
@@ -165,109 +171,79 @@ class TranslationEngine {
     required String continuity,
     required bool Function() shouldCancel,
     required void Function(String partialChunk) onStreamProgress,
+    required Future<String> Function(Future<String> Function()) schedule,
     void Function(Duration delay)? onRetry,
   }) async {
-    Object? lastError;
-    for (var attempt = 0; attempt <= 4; attempt++) {
+    for (var attempt = 0;; attempt++) {
       if (shouldCancel() || cancelToken.isCancelled) {
         throw TranslationCancelledException();
       }
       try {
-        return await translateChunk(
-          chunk,
-          terms: terms,
-          interfaceLabels: interfaceLabels,
-          continuity: continuity,
-          shouldCancel: shouldCancel,
-          onStreamProgress: onStreamProgress,
-        );
+        return await schedule(() => translateChunk(
+              chunk,
+              terms: terms,
+              interfaceLabels: interfaceLabels,
+              continuity: continuity,
+              shouldCancel: shouldCancel,
+              onStreamProgress: onStreamProgress,
+            ));
       } on TranslationCancelledException {
         rethrow;
-      } on DioException catch (e) {
+      } on DioException catch (error) {
         if (shouldCancel() || cancelToken.isCancelled) {
           throw TranslationCancelledException();
         }
-        lastError = e;
-        final status = e.response?.statusCode;
-        final retryable =
-            status == 429 || status == 500 || status == 502 || status == 503;
-        final retryLimit = status == 429 ? 4 : 2;
+        final body = error.response?.data;
+        if (body is ResponseBody) {
+          try {
+            await body.stream.listen((_) {}).cancel();
+          } catch (_) {
+            // The failed response may already have been closed by the transport.
+          }
+        }
+        final status = error.response?.statusCode;
+        final retryable = const {429, 500, 502, 503, 504}.contains(status) ||
+            error.type == DioExceptionType.connectionTimeout;
+        final retryLimit = status == 429 ? 3 : 2;
         if (!retryable || attempt >= retryLimit) {
-          final msg = status == 429
-              ? 'Rate limit reached. Try again shortly.'
-              : await _describeApiError(e);
-          throw TranslationChunkFailure(index, total, msg);
+          final message = switch (status) {
+            429 => 'Rate limit reached. Try again shortly.',
+            401 || 403 => 'Provider authentication failed. Check the API key.',
+            final int code => 'Provider rejected the request (HTTP $code).',
+            null => 'Could not connect to the provider.',
+          };
+          throw TranslationChunkFailure(index, total, message);
         }
-        final delay = _retryDelay(e, attempt);
+        final delay = _retryDelay(error, attempt);
         onRetry?.call(delay);
         await _waitBeforeRetry(delay, shouldCancel);
-      } catch (e) {
-        if (shouldCancel() || cancelToken.isCancelled) {
-          throw TranslationCancelledException();
-        }
-        lastError = e;
-        if (attempt >= 2) {
-          throw TranslationChunkFailure(index, total, e.toString());
-        }
-        final delay = Duration(seconds: 2 * (attempt + 1));
-        onRetry?.call(delay);
-        await _waitBeforeRetry(delay, shouldCancel);
+      } on FormatException {
+        throw TranslationChunkFailure(
+            index, total, 'Invalid streaming response.');
+      } on StateError catch (error) {
+        // A stream that has generated content may already have billed the user.
+        throw TranslationChunkFailure(index, total, error.message.toString());
+      } on IOException {
+        throw TranslationChunkFailure(
+            index, total, 'Connection interrupted. Resume to retry.');
       }
     }
-    throw TranslationChunkFailure(
-      index,
-      total,
-      lastError?.toString() ?? 'Unknown error',
-    );
-  }
-
-  Future<String> _describeApiError(DioException e) async {
-    final data = e.response?.data;
-    String? body;
-
-    if (data is Map) {
-      final message = data['error']?['message'] ?? data['message'];
-      if (message != null) return message.toString();
-    } else if (data is String) {
-      body = data;
-    } else if (data is ResponseBody) {
-      try {
-        final bytes = <int>[];
-        await for (final part in data.stream) {
-          bytes.addAll(part);
-          if (bytes.length > 8192) break;
-        }
-        body = utf8.decode(bytes, allowMalformed: true);
-      } catch (_) {
-        body = null;
-      }
-    }
-
-    if (body != null && body.trim().isNotEmpty) {
-      try {
-        final decoded = jsonDecode(body);
-        if (decoded is Map) {
-          final message = decoded['error']?['message'] ?? decoded['message'];
-          if (message != null) return message.toString();
-        }
-      } catch (_) {}
-      final trimmed = body.trim();
-      return trimmed.length > 300 ? trimmed.substring(0, 300) : trimmed;
-    }
-
-    final status = e.response?.statusCode;
-    if (status != null) return 'Server rejected the request (HTTP $status).';
-    return e.message ?? 'network error';
   }
 
   Future<void> _waitBeforeRetry(
     Duration delay,
     bool Function() shouldCancel,
   ) async {
-    await Future.any<void>([
-      Future<void>.delayed(delay),
-      cancelToken.whenCancel.then<void>((_) {}),
-    ]);
+    final elapsed = Completer<void>();
+    final timer = Timer(delay, elapsed.complete);
+    try {
+      await Future.any<void>([
+        elapsed.future,
+        cancelToken.whenCancel.then<void>((_) {}),
+      ]);
+    } finally {
+      timer.cancel();
+    }
     if (shouldCancel() || cancelToken.isCancelled) {
       throw TranslationCancelledException();
     }
@@ -279,29 +255,32 @@ class TranslationEngine {
     final retryAfterDelay = _parseRetryAfter(retryAfter);
     if (retryAfterDelay != null) return retryAfterDelay;
 
+    Duration? reset;
     for (final name in const [
       'x-ratelimit-reset-tokens',
       'x-ratelimit-reset-requests',
     ]) {
-      final resetDelay = _parseDuration(headers?.value(name));
-      if (resetDelay != null) return resetDelay;
+      final candidate = _parseDuration(headers?.value(name));
+      if (candidate != null && (reset == null || candidate > reset)) {
+        reset = candidate;
+      }
     }
-
-    if (error.response?.statusCode == 429) {
-      return Duration(seconds: attempt == 0 ? 30 : 60);
-    }
-    return Duration(seconds: 2 * (attempt + 1));
+    if (reset != null) return reset;
+    final initial = error.response?.statusCode == 429 ? 15 : 2;
+    return Duration(
+        milliseconds: initial * 1000 * (1 << attempt) + Random().nextInt(750));
   }
 
   Duration? _parseRetryAfter(String? value) {
     if (value == null) return null;
     final seconds = int.tryParse(value.trim());
     if (seconds != null) return Duration(seconds: seconds.clamp(1, 300));
-
-    final date = DateTime.tryParse(value);
-    if (date == null) return null;
-    final delay = date.toUtc().difference(DateTime.now().toUtc());
-    return Duration(milliseconds: delay.inMilliseconds.clamp(1000, 300000));
+    try {
+      final delay = HttpDate.parse(value).difference(DateTime.now().toUtc());
+      return Duration(milliseconds: delay.inMilliseconds.clamp(1000, 300000));
+    } on FormatException {
+      return null;
+    }
   }
 
   Duration? _parseDuration(String? value) {
@@ -362,9 +341,12 @@ class TranslationEngine {
     prompt
       ..writeln(
         switch (mode) {
-          TranslationMode.full => 'Translate into English. Keep paragraph breaks.',
-          TranslationMode.gist => 'Condense to about half length. Preserve meaningful dialogue and context.',
-          TranslationMode.rapid => 'Rapid Read: about 25–30% of full English length. Preserve essential events and identities; compress minor dialogue and filler.',
+          TranslationMode.full =>
+            'Translate into English. Keep paragraph breaks.',
+          TranslationMode.gist =>
+            'Condense to about half length. Preserve meaningful dialogue and context.',
+          TranslationMode.rapid =>
+            'Rapid Read: about 25–30% of full English length. Preserve essential events and identities; compress minor dialogue and filler.',
         },
       )
       ..writeln();
@@ -399,7 +381,7 @@ class TranslationEngine {
     );
 
     final buffer = StringBuffer();
-    var sawDone = false;
+    final eventData = StringBuffer();
     var sawNormalFinish = false;
     final progressClock = Stopwatch()..start();
     var lastProgress = Duration.zero;
@@ -412,15 +394,21 @@ class TranslationEngine {
       if (shouldCancel() || cancelToken.isCancelled) {
         throw TranslationCancelledException();
       }
-      if (line.isEmpty) continue;
-      if (!line.startsWith('data:')) continue;
-
-      final data = line.substring(5).trimLeft();
-      if (data.isEmpty) continue;
-      if (data == '[DONE]') {
-        sawDone = true;
-        break;
+      if (line.isNotEmpty) {
+        if (line.startsWith('data:')) {
+          final field = line.substring(5);
+          eventData.writeln(field.startsWith(' ') ? field.substring(1) : field);
+          if (eventData.length > 256 * 1024) {
+            throw const FormatException('Streaming event too large');
+          }
+        }
+        continue;
       }
+      if (eventData.isEmpty) continue;
+      final data = eventData.toString().trim();
+      eventData.clear();
+      if (data.isEmpty) continue;
+      if (data == '[DONE]') break;
 
       final decoded = jsonDecode(data);
       if (decoded is! Map<String, dynamic>) {
@@ -438,6 +426,11 @@ class TranslationEngine {
         throw const FormatException('Streaming response has no choices');
       }
       final choice = choices.first as Map;
+      if (choices.length != 1 ||
+          (choice['index'] ?? 0) != 0 ||
+          sawNormalFinish) {
+        throw const FormatException('Unexpected streaming choice');
+      }
       final finishReason = choice['finish_reason'];
       if (finishReason != null) {
         if (finishReason != 'stop') {
@@ -448,7 +441,15 @@ class TranslationEngine {
         sawNormalFinish = true;
       }
       final delta = choice['delta'];
-      final content = delta is Map ? delta['content'] as String? : null;
+      if (delta is! Map ||
+          delta['refusal'] != null ||
+          delta['tool_calls'] != null) {
+        throw const FormatException('Unexpected streaming delta');
+      }
+      final content = delta['content'];
+      if (content != null && content is! String) {
+        throw const FormatException('Invalid translated text');
+      }
       if (content != null && content.isNotEmpty) {
         buffer.write(content);
         if (progressClock.elapsed - lastProgress >=
@@ -463,7 +464,7 @@ class TranslationEngine {
     if (result.isEmpty) {
       throw StateError('Empty response from ${provider.displayName} API');
     }
-    if (!sawDone && !sawNormalFinish) {
+    if (!sawNormalFinish) {
       throw StateError('Incomplete response from ${provider.displayName} API');
     }
     if (shouldCancel() || cancelToken.isCancelled) {

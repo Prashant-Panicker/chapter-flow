@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -100,12 +101,39 @@ class OfflineSpeech {
   static const _channel = MethodChannel('chapterflow/offline_speech');
   static const _voiceKey = 'narration_offline_voice';
 
-  static Future<OfflineVoiceList> voices() async {
+  static int _nextRequest = 0;
+  static final _requests = <Object, Set<int>>{};
+
+  static Future<T?> _request<T>(
+    String method,
+    Map<String, Object?> arguments,
+    Duration timeout,
+    Object owner,
+  ) async {
+    final request = ++_nextRequest;
+    final requests = _requests.putIfAbsent(owner, () => {});
+    requests.add(request);
+    try {
+      return await _channel.invokeMethod<T>(method, {
+        ...arguments,
+        'request': request,
+      }).timeout(timeout);
+    } on TimeoutException {
+      await _cancelRequest(request);
+      rethrow;
+    } finally {
+      requests.remove(request);
+      if (requests.isEmpty) _requests.remove(owner);
+    }
+  }
+
+  static Future<OfflineVoiceList> voices({required Object owner}) async {
     if (!Platform.isAndroid) {
       throw UnsupportedError('Offline narration is currently Android only.');
     }
-    final result = await _channel.invokeMapMethod<Object?, Object?>('voices')
-        .timeout(const Duration(seconds: 15));
+    final result = await _request<Map<Object?, Object?>>(
+      'voices', const {}, const Duration(seconds: 15), owner,
+    );
     if (result == null) throw StateError('No Android speech engine.');
     return OfflineVoiceList(
       result['engine'] as String? ?? 'default',
@@ -122,28 +150,32 @@ class OfflineSpeech {
     await (await SharedPreferences.getInstance()).setString(_voiceKey, list.keyFor(voice));
   }
 
-  static Future<void> synthesize(String voice, String text, String path) async {
-    final ok = await _channel.invokeMethod<bool>('synthesize', {
+  static Future<void> synthesize(
+    String voice, String text, String path, {required Object owner}
+  ) async {
+    final ok = await _request<bool>('synthesize', {
       'voice': voice,
       'text': text,
       'path': path,
-    }).timeout(const Duration(seconds: 90));
+    }, const Duration(seconds: 90), owner);
     if (ok != true) throw StateError('Speech generation failed.');
   }
 
-  static Future<void> preview(OfflineVoice voice) async {
-    await _channel.invokeMethod<bool>('preview', {'voice': voice.id})
-        .timeout(const Duration(seconds: 20));
+  static Future<void> preview(OfflineVoice voice, {required Object owner}) async {
+    await _request<bool>('preview', {'voice': voice.id}, const Duration(seconds: 20), owner);
   }
 
-  static Future<void> cancel() async {
+  static Future<void> _cancelRequest(int request) async {
     try {
-      if (Platform.isAndroid) {
-        await _channel.invokeMethod<void>('cancel').timeout(const Duration(seconds: 3));
-      }
+      await _channel.invokeMethod<void>('cancel', request).timeout(const Duration(seconds: 3));
     } catch (_) {
-      // Cancellation must not prevent the player or cache from being released.
+      // Cleanup of the app session must still be possible.
     }
+  }
+
+  static Future<void> cancel(Object owner) async {
+    final requests = _requests[owner]?.toList() ?? [];
+    await Future.wait(requests.map(_cancelRequest));
   }
 
   static Future<bool> openSettings() async =>

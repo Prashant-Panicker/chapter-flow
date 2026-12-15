@@ -48,6 +48,66 @@ void main() {
     expect(a.seriesKey, isNot(b.seriesKey));
   });
 
+  test('canonical contents separate books with identical display titles', () {
+    final first = Chapter.seriesKeyFor(
+      'https://test.invalid/books/first/chapter/3',
+      tocUrl: 'https://test.invalid/books/first/contents',
+    );
+    final other = Chapter.seriesKeyFor(
+      'https://test.invalid/books/second/chapter/3',
+      tocUrl: 'https://test.invalid/books/second/contents',
+    );
+    expect(first, isNot(other));
+    expect(first, Chapter.seriesKeyFor(
+      'https://test.invalid/books/first/chapter/4',
+      tocUrl: 'https://test.invalid/books/first/contents/',
+    ));
+    expect(Chapter.seriesKeyFor('https://test.invalid/books/first/chapter/3'),
+      Chapter.seriesKeyFor('https://test.invalid/books/first/chapter/4'));
+  });
+
+  test('a scoped work keeps its identity across descriptive chapter URLs', () {
+    const origin = 'https://test.invalid';
+    final first = Chapter.seriesKeyFor('$origin/novels/east/the-arrival');
+    final second = Chapter.seriesKeyFor('$origin/novels/east/open-water',
+        tocUrl: '$origin/novels/east/contents/');
+    final flat = Chapter.seriesKeyFor('$origin/read/892',
+        tocUrl: '$origin/novels/east/toc');
+    expect(first, second);
+    expect(first, flat);
+    expect(first, isNot(Chapter.seriesKeyFor('$origin/novels/west/the-arrival')));
+    expect(Chapter.seriesKeyFor('$origin/east/chapter-002-late-ferry'),
+        Chapter.seriesKeyFor('$origin/east/chapter-003-storm'));
+  });
+
+  test('matching scoped Contents reconcile alternate chapter routes', () {
+    const origin = 'https://novel.invalid';
+    const toc = '$origin/books/river/contents';
+    final first = Chapter.seriesKeyFor('$origin/books/river/first-light', tocUrl: toc);
+    final alternate = '$origin/read/river/chapter-after-midnight';
+    expect(Chapter.seriesKeyFor(alternate, tocUrl: toc), first);
+    expect(Chapter.seriesKeyFor(alternate, tocUrl: '/books/river/contents'), first);
+    expect(Chapter.seriesKeyFor('$origin/books/river/another-morning'), first);
+    expect(Chapter.seriesKeyFor('$origin/read/ocean/chapter-at-sea', tocUrl: toc),
+        isNot(first));
+    expect(Chapter.seriesKeyFor('$origin/en/read/river/chapter-at-dawn', tocUrl: toc),
+        isNot(first));
+    expect(Chapter.seriesKeyFor(alternate, tocUrl: '$origin/contents'), isNot(first));
+    expect(Chapter.seriesKeyFor(alternate, tocUrl: '$origin/books/river/login'),
+        isNot(first));
+  });
+
+  test('generic chapter and contents routes do not establish a shared work', () {
+    const origin = 'https://test.invalid';
+    final first = Chapter.seriesKeyFor('$origin/fiction/chapter/7',
+        tocUrl: '$origin/contents');
+    final second = Chapter.seriesKeyFor('$origin/fiction/chapter/8',
+        tocUrl: '$origin/contents');
+    expect(first, isNot(second));
+    expect(Chapter.seriesKeyFor('$origin/read/31'),
+        isNot(Chapter.seriesKeyFor('$origin/read/32')));
+  });
+
   test('new cache metadata survives a Hive disk round trip', () async {
     final directory =
         await Directory.systemTemp.createTemp('chapterflow-test-');

@@ -20,28 +20,33 @@ class ChapterProcessingService : Service() {
         private const val CHANNEL = "chapterflow.processing"
         private const val NOTIFICATION = 4512
         private const val STOP = "chapterflow.STOP_PROCESSING"
-        var onInterrupted: (() -> Unit)? = null
-        var onStarted: ((Boolean) -> Unit)? = null
-        var requested = false
+        const val SESSION = "processingSession"
+        var onInterrupted: ((Long) -> Unit)? = null
+        var onStarted: ((Long, Boolean) -> Unit)? = null
+        var requestedSession: Long? = null
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var activeSession: Long? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val session = intent?.getLongExtra(SESSION, -1L) ?: -1L
         if (intent?.action == STOP) {
-            requested = false
-            onInterrupted?.invoke()
-            stopSelf()
+            if (activeSession == session && requestedSession == session) {
+                interruptSession()
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
-        if (!requested) {
-            stopSelf()
+        if (session < 0 || requestedSession != session) {
+            if (requestedSession == null) stopSelfResult(startId)
             return START_NOT_STICKY
         }
+        activeSession = session
         try {
-            startForeground(NOTIFICATION, notification())
+            startForeground(NOTIFICATION, notification(session))
             if (wakeLock?.isHeld != true) {
                 val manager = getSystemService(POWER_SERVICE) as PowerManager
                 wakeLock = manager.newWakeLock(
@@ -51,19 +56,16 @@ class ChapterProcessingService : Service() {
                     acquire(6L * 60L * 60L * 1000L)
                 }
             }
-            onStarted?.invoke(true)
-            onStarted = null
+            onStarted?.invoke(session, true)
         } catch (_: Exception) {
-            onStarted?.invoke(false)
-            onStarted = null
-            requested = false
-            onInterrupted?.invoke()
+            interruptSession()
+            onStarted?.invoke(session, false)
             stopSelf()
         }
         return START_NOT_STICKY
     }
 
-    private fun notification(): Notification {
+    private fun notification(session: Long): Notification {
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             manager.createNotificationChannel(NotificationChannel(
@@ -77,7 +79,8 @@ class ChapterProcessingService : Service() {
             }, flags
         )
         val stop = PendingIntent.getService(
-            this, 1, Intent(this, ChapterProcessingService::class.java).setAction(STOP), flags
+            this, session.hashCode(), Intent(this, ChapterProcessingService::class.java)
+                .setAction(STOP).putExtra(SESSION, session), flags
         )
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             Notification.Builder(this, CHANNEL) else Notification.Builder(this)
@@ -93,19 +96,24 @@ class ChapterProcessingService : Service() {
             .build()
     }
 
+    private fun interruptSession() {
+        val session = activeSession ?: return
+        activeSession = null
+        if (requestedSession == session) {
+            requestedSession = null
+            onInterrupted?.invoke(session)
+        }
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
-        requested = false
-        onInterrupted?.invoke()
+        interruptSession()
         stopSelf()
     }
 
     override fun onDestroy() {
         if (wakeLock?.isHeld == true) wakeLock?.release()
         wakeLock = null
-        if (requested) {
-            requested = false
-            onInterrupted?.invoke()
-        }
+        interruptSession()
         super.onDestroy()
     }
 }

@@ -2,11 +2,33 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:chapterflow/models/glossary_entry.dart';
 import 'package:chapterflow/services/translation_service.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('cancel during the final checkpoint prevents a successful result', () async {
+    final service = _service((_) async => _translation('Complete'));
+    addTearDown(service.dispose);
+    final writing = Completer<void>();
+    final committed = Completer<void>();
+    final result = service.translateChapter(
+      rawText: 'One passage',
+      shouldCancel: () => false,
+      onProgress: (_, __, ___) {},
+      onChunkComplete: (_, __, ___) {
+        writing.complete();
+        return committed.future;
+      },
+    );
+    final checked = expectLater(result, throwsA(isA<TranslationCancelledException>()));
+    await writing.future;
+    service.cancel();
+    committed.complete();
+    await checked;
+  });
+
   test('awaits durable checkpoint completion before requesting the next chunk',
       () async {
     final saving = Completer<void>();
@@ -36,6 +58,39 @@ void main() {
     saving.complete();
     expect(await result, 'part 1\n\npart 2');
     expect(requests, 2);
+  });
+
+  test('label-only chunks preserve checkpoints and story continuity', () async {
+    const label = GlossaryEntry(
+      source: 'Bookmark this chapter',
+      english: 'Bookmark this chapter',
+      type: 'Interface label',
+      style: GlossaryStyle.english,
+    );
+    final checkpoints = <List<String>>[];
+    final references = <String>[];
+    final service = _service((request) async {
+      final messages = (request.data as Map)['messages'] as List;
+      final user = jsonDecode((messages.last as Map)['content'] as String) as Map;
+      references.add(user['reference'] as String);
+      return _translation(references.length == 1 ? 'First passage' : 'Next passage');
+    });
+    addTearDown(service.dispose);
+    final result = await service.translateChapter(
+      rawText: ['a' * 3000, label.source, 'b' * 3000].join('\n\n'),
+      glossary: () => const [label],
+      shouldCancel: () => false,
+      onProgress: (_, __, ___) {},
+      onChunkComplete: (_, __, parts) => checkpoints.add(parts),
+    );
+    expect(result, 'First passage\n\nNext passage');
+    expect(references, hasLength(2));
+    expect(references.last, contains('First passage'));
+    expect(checkpoints, [
+      ['First passage'],
+      ['First passage', ''],
+      ['First passage', '', 'Next passage'],
+    ]);
   });
 
   test('cancels a queued translation before the running request completes',

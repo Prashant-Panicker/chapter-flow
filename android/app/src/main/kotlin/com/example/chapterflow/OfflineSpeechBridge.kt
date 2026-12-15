@@ -19,11 +19,20 @@ class OfflineSpeechBridge(private val activity: Activity) {
     private var engine: TextToSpeech? = null
     private var ready = false
     private var closed = false
-    private val waiting = mutableListOf<(TextToSpeech?) -> Unit>()
-    private data class Pending(val id: String, val result: MethodChannel.Result)
+    private data class Waiting(
+        val result: MethodChannel.Result,
+        val callback: (TextToSpeech?) -> Unit
+    )
+    private val waiting = linkedMapOf<Long, Waiting>()
+    private var engineGeneration = 0
+    private data class Pending(val id: String, val request: Long, val result: MethodChannel.Result)
     private var pending: Pending? = null
 
-    private fun ensureEngine(callback: (TextToSpeech?) -> Unit) {
+    private fun ensureEngine(
+        request: Long,
+        result: MethodChannel.Result,
+        callback: (TextToSpeech?) -> Unit
+    ) {
         if (closed) {
             callback(null)
             return
@@ -32,11 +41,12 @@ class OfflineSpeechBridge(private val activity: Activity) {
             callback(engine)
             return
         }
-        waiting.add(callback)
+        waiting[request] = Waiting(result, callback)
         if (engine != null) return
+        val generation = ++engineGeneration
         engine = TextToSpeech(activity.applicationContext) { status ->
             main.post {
-                if (closed) return@post
+                if (closed || generation != engineGeneration) return@post
                 val current = engine
                 ready = status == TextToSpeech.SUCCESS && current != null
                 if (ready) {
@@ -60,9 +70,9 @@ class OfflineSpeechBridge(private val activity: Activity) {
                     current?.shutdown()
                     engine = null
                 }
-                val callbacks = waiting.toList()
+                val callbacks = waiting.values.toList()
                 waiting.clear()
-                callbacks.forEach { it(if (ready) engine else null) }
+                callbacks.forEach { it.callback(if (ready) engine else null) }
             }
         }
     }
@@ -82,17 +92,25 @@ class OfflineSpeechBridge(private val activity: Activity) {
         else request.result.error("TTS_FAILED", error, null)
     }
 
-    private fun cancel() {
-        val request = pending
-        pending = null
-        engine?.stop()
-        request?.result?.error("CANCELLED", "Speech cancelled", null)
+    private fun cancel(request: Long) {
+        waiting.remove(request)?.result?.error("CANCELLED", "Speech cancelled", null)
+        val playing = pending
+        if (playing?.request == request) {
+            pending = null
+            engine?.stop()
+            playing.result.error("CANCELLED", "Speech cancelled", null)
+        }
+        if (!ready && waiting.isEmpty()) {
+            ++engineGeneration
+            engine?.shutdown()
+            engine = null
+        }
     }
 
     fun handle(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "cancel" -> {
-                cancel()
+                (call.arguments as? Number)?.toLong()?.let { cancel(it) }
                 result.success(null)
                 return
             }
@@ -116,13 +134,18 @@ class OfflineSpeechBridge(private val activity: Activity) {
                 return
             }
         }
+        val request = call.argument<Number>("request")?.toLong()
+        if (request == null) {
+            result.error("BAD_REQUEST", "Missing speech request", null)
+            return
+        }
         // Refresh the system-selected engine after a user installs or changes voices.
         if (call.method == "voices" && ready && pending == null) {
             engine?.shutdown()
             engine = null
             ready = false
         }
-        ensureEngine { tts ->
+        ensureEngine(request, result) { tts ->
             if (tts == null) {
                 result.error("NO_ENGINE", "No working Android speech engine. Install an English offline voice in Android settings.", null)
                 return@ensureEngine
@@ -159,7 +182,7 @@ class OfflineSpeechBridge(private val activity: Activity) {
                 val id = UUID.randomUUID().toString()
                 val status: Int
                 if (call.method == "preview") {
-                    pending = Pending(id, result)
+                    pending = Pending(id, request, result)
                     status = tts.speak(
                         "Welcome to ChapterFlow. This is a sample of your audiobook narration.",
                         TextToSpeech.QUEUE_FLUSH, Bundle(), id
@@ -177,7 +200,7 @@ class OfflineSpeechBridge(private val activity: Activity) {
                         result.error("BAD_PATH", "Speech file must be in the private narration cache", null)
                         return@ensureEngine
                     }
-                    pending = Pending(id, result)
+                    pending = Pending(id, request, result)
                     status = tts.synthesizeToFile(text, Bundle(), file, id)
                 }
                 if (status != TextToSpeech.SUCCESS) finish(id, "Could not start offline speech")
@@ -193,9 +216,12 @@ class OfflineSpeechBridge(private val activity: Activity) {
 
     fun shutdown() {
         closed = true
-        cancel()
-        waiting.toList().forEach { it(null) }
+        ++engineGeneration
+        pending?.result?.error("CANCELLED", "Speech cancelled", null)
+        pending = null
+        waiting.values.toList().forEach { it.result.error("CANCELLED", "Speech cancelled", null) }
         waiting.clear()
+        engine?.stop()
         engine?.shutdown()
         engine = null
         ready = false
