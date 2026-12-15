@@ -1,4 +1,4 @@
-name: Build Android APK
+name: ChapterFlow CI and Android release
 
 on:
   pull_request:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       signed_release:
-        description: Build and upload a signed release from main
+        description: Build, sign, and publish the Android APK to GitHub Releases
         type: boolean
         default: false
 
@@ -18,9 +18,14 @@ jobs:
   verify:
     uses: ./.github/workflows/flutter-test.yml
 
-  build:
+  release:
     needs: verify
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.signed_release == true
+    permissions:
+      contents: write
+    concurrency:
+      group: chapterflow-android-release
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -34,9 +39,52 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Verify the version and signing key before building
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_STORE_BASE64: ${{ secrets.CHAPTERFLOW_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.CHAPTERFLOW_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.CHAPTERFLOW_RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.CHAPTERFLOW_RELEASE_KEY_PASSWORD }}
+          RELEASE_SIGNER_SHA256: ${{ vars.CHAPTERFLOW_RELEASE_SIGNER_SHA256 }}
+        run: |
+          : "${RELEASE_STORE_BASE64:?Missing signing keystore}"
+          : "${RELEASE_STORE_PASSWORD:?Missing signing store password}"
+          : "${RELEASE_KEY_ALIAS:?Missing signing key alias}"
+          : "${RELEASE_KEY_PASSWORD:?Missing signing key password}"
+          : "${RELEASE_SIGNER_SHA256:?Missing expected signer SHA-256}"
+          version="$(awk '$1 == "version:" { print $2; exit }' pubspec.yaml)"
+          version="${version%%+*}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::pubspec.yaml must specify a valid release version."
+            exit 1
+          fi
+          tag="v$version"
+          ref="refs/tags/$tag"
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          tags="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')"
+          if grep -Fxq "$tag" <<< "$releases" || grep -Fxq "$ref" <<< "$tags"; then
+            echo "::error::Release or tag $tag already exists. Advance the app version before releasing."
+            exit 1
+          fi
+          umask 077
+          signing_dir="$(mktemp -d "$RUNNER_TEMP/chapterflow-signing.XXXXXX")"
+          trap 'rm -f -- "$signing_dir/keystore.p12" "$signing_dir/request.csr"; rmdir -- "$signing_dir"' EXIT
+          store="$signing_dir/keystore.p12"
+          printf '%s' "$RELEASE_STORE_BASE64" | base64 --decode > "$store"
+          actual="$(keytool -exportcert -keystore "$store" -storepass:env RELEASE_STORE_PASSWORD \
+            -alias "$RELEASE_KEY_ALIAS" | sha256sum | awk '{ print $1 }')"
+          test "$actual" = "${RELEASE_SIGNER_SHA256,,}"
+          keytool -certreq -keystore "$store" -storepass:env RELEASE_STORE_PASSWORD \
+            -keypass:env RELEASE_KEY_PASSWORD -alias "$RELEASE_KEY_ALIAS" -file "$signing_dir/request.csr"
+          {
+            echo "RELEASE_TAG=$tag"
+            echo "RELEASE_VERSION=$version"
+            echo "RELEASE_BUILD_NUMBER=$((GITHUB_RUN_NUMBER + 1))"
+          } >> "$GITHUB_ENV"
+
       - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
-        with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
       - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
@@ -62,7 +110,8 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             log="$RUNNER_TEMP/chapterflow-build.log"
-            if flutter build apk --release --no-pub --build-number "$((GITHUB_RUN_NUMBER + 1))" 2>&1 | tee "$log"; then
+            if flutter build apk --release --no-pub --build-name "$RELEASE_VERSION" \
+              --build-number "$RELEASE_BUILD_NUMBER" 2>&1 | tee "$log"; then
               exit 0
             fi
             if [[ "$attempt" == 3 ]] || ! grep -Eqi 'Received status code (429|502|503|504)|Read timed out|Connection timed out' "$log"; then
@@ -72,7 +121,6 @@ jobs:
           done
 
       - name: Sign and verify release APK
-        if: inputs.signed_release == true
         shell: bash
         env:
           RELEASE_STORE_BASE64: ${{ secrets.CHAPTERFLOW_RELEASE_KEYSTORE_BASE64 }}
@@ -81,11 +129,6 @@ jobs:
           RELEASE_KEY_PASSWORD: ${{ secrets.CHAPTERFLOW_RELEASE_KEY_PASSWORD }}
           RELEASE_SIGNER_SHA256: ${{ vars.CHAPTERFLOW_RELEASE_SIGNER_SHA256 }}
         run: |
-          : "${RELEASE_STORE_BASE64:?Missing signing keystore}"
-          : "${RELEASE_STORE_PASSWORD:?Missing signing store password}"
-          : "${RELEASE_KEY_ALIAS:?Missing signing key alias}"
-          : "${RELEASE_KEY_PASSWORD:?Missing signing key password}"
-          : "${RELEASE_SIGNER_SHA256:?Missing expected signer SHA-256}"
           umask 077
           store="$(mktemp "$RUNNER_TEMP/chapterflow-keystore.XXXXXX")"
           trap 'rm -f -- "$store"' EXIT
@@ -97,20 +140,26 @@ jobs:
             unsigned="build/app/outputs/apk/release/app-release-unsigned.apk"
           fi
           test -s "$unsigned"
-          output="$RUNNER_TEMP/chapterflow-release/app-release.apk"
+          output="$RUNNER_TEMP/chapterflow-release/ChapterFlow-$RELEASE_VERSION.apk"
           "$tools/apksigner" sign --ks "$store" --ks-key-alias "$RELEASE_KEY_ALIAS" \
             --ks-pass env:RELEASE_STORE_PASSWORD --key-pass env:RELEASE_KEY_PASSWORD \
             --out "$output" "$unsigned"
           actual="$("$tools/apksigner" verify --print-certs "$output" |
             awk -F ': ' '/Signer #1 certificate SHA-256 digest/ { print tolower($2) }')"
           test "$actual" = "${RELEASE_SIGNER_SHA256,,}"
-          "$tools/aapt" dump badging "$output" |
-            grep -F "versionCode='$((GITHUB_RUN_NUMBER + 1))'"
+          badging="$("$tools/aapt" dump badging "$output")"
+          grep -F "package: name='com.example.chapterflow' versionCode='$RELEASE_BUILD_NUMBER' versionName='$RELEASE_VERSION'" <<< "$badging"
+          echo "RELEASE_APK=$output" >> "$GITHUB_ENV"
 
-      - name: Upload signed APK
-        if: inputs.signed_release == true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: chapterflow-release-apk
-          path: ${{ runner.temp }}/chapterflow-release/app-release.apk
-          if-no-files-found: error
+      - name: Publish signed APK to GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" "$RELEASE_APK" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "ChapterFlow $RELEASE_VERSION" --generate-notes "${flags[@]}"

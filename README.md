@@ -17,18 +17,20 @@ OpenAI-compatible APIs, called directly from your device with your own API key.
 
 ## Install
 
-Download `chapterflow-release-apk` from a signed **Build Android APK** run on
-`main`. For local development, use Flutter 3.44.8 and Java 17:
+Download the signed APK from [GitHub Releases](https://github.com/Prashant-Panicker/chapter-flow/releases/latest). For
+local development, use Flutter 3.44.8 and Java 17:
 
 ```bash
 flutter pub get --enforce-lockfile
 flutter run
 ```
 
-CI runs analysis, tests, and coverage on pull requests and pushes to `main`.
-The unsigned Android build runs only on `main`. To sign and upload a release,
-dispatch **Build Android APK** from `main` with **signed_release** enabled.
-Configure these repository secrets with the same release key for every upload:
+Pull requests and normal pushes to `main` run analysis, tests, and coverage.
+To publish a release, update the version in `pubspec.yaml` and dispatch
+**ChapterFlow CI and Android release** from `main` with **signed_release**
+enabled. The release job checks the version and signing key before building,
+then publishes the verified APK to GitHub Releases. Configure these repository
+secrets with the same release key for every release:
 
 - `CHAPTERFLOW_RELEASE_KEYSTORE_BASE64`
 - `CHAPTERFLOW_RELEASE_STORE_PASSWORD`
