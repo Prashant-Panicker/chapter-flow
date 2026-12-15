@@ -25,10 +25,10 @@ flutter pub get --enforce-lockfile
 flutter run
 ```
 
-CI runs analysis, tests, coverage and an unsigned Android build on pull
-requests and pushes to `main`. A maintainer can dispatch **Build Android APK**
-from `main` with **signed_release** enabled. Configure these repository secrets
-with the same release key for every upload:
+CI runs analysis, tests, and coverage on pull requests and pushes to `main`.
+The unsigned Android build runs only on `main`. To sign and upload a release,
+dispatch **Build Android APK** from `main` with **signed_release** enabled.
+Configure these repository secrets with the same release key for every upload:
 
 - `CHAPTERFLOW_RELEASE_KEYSTORE_BASE64`
 - `CHAPTERFLOW_RELEASE_STORE_PASSWORD`

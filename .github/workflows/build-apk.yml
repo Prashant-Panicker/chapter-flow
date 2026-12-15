@@ -20,7 +20,7 @@ jobs:
 
   build:
     needs: verify
-    if: inputs.signed_release != true || github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
