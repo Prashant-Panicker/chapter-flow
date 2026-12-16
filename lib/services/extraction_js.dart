@@ -44,7 +44,7 @@ const String kExtractChapterJs = r"""
   var bodySelectors = [
     '#chaptercontent', '#chapter-content', '#chapter_content',
     '.chapter-content', '.chapter_content', '.chaptercontent',
-    '#booktext', '#BookText', '.readcontent', '.read-content',
+    '#booktext', '#BookText', '.readcotent', '.readcontent', '.read-content',
     '.novel-content', '.book-content', '#htmlContent', '#TextContent',
     '#content', 'article', '.content', '.txt', '.text', '.chapter', '#chapters'
   ];
@@ -141,7 +141,7 @@ const String kExtractChapterJs = r"""
   function findChapterTitle() {
     var sels = [
       '.bookname h1', '#chapter-title', '.chapter-title', '.chapter_title',
-      '.chaptertitle', 'h1.title', '.content h1', 'h1', 'h2'
+      '.chaptertitle', '.readtitle', 'h1.title', '.content h1', 'h1', 'h2'
     ];
     for (var i = 0; i < sels.length; i++) {
       var el = document.querySelector(sels[i]);
@@ -197,7 +197,7 @@ const String kExtractChapterJs = r"""
 
   function findChapterNumber() {
     var sources = [];
-    var heads = document.querySelectorAll('h1, h2, .chapter-title, .bookname h1, #chapter-title');
+    var heads = document.querySelectorAll('h1, h2, .chapter-title, .readtitle, .bookname h1, #chapter-title');
     for (var i = 0; i < heads.length && i < 4; i++) {
       sources.push((heads[i].innerText || heads[i].textContent || '').trim());
     }
